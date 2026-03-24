@@ -1,0 +1,7 @@
+pyterrier
+torch
+pyterrier_dr
+ir_datasets
+ir-measures
+pytrec-eval-terrier
+faiss-cpu
