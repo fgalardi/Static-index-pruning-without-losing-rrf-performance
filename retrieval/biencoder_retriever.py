@@ -10,7 +10,9 @@ class BiEncoderRetriever:
         #dataset_df = dataset_loader.create_dataframe()
     
         self.index = pyterrier_dr.FlexIndex('my_index.flex')
-        self.model = pyterrier_dr.SBertBiEncoder('sentence-transformers/all-MiniLM-L6-v2')
+        #provare ad usare intfloat/e5-base-v2
+        self.model = pyterrier_dr.SBertBiEncoder('intfloat/e5-base-v2')
+        #self.model = pyterrier_dr.SBertBiEncoder('sentence-transformers/all-MiniLM-L6-v2')
 
 # indexing: resta uguale
     def build_index(self, dataset_df):
