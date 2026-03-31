@@ -6,3 +6,7 @@ ir-measures
 pytrec-eval-terrier
 faiss-cpu
 spacy
+transformers
+sentence-transformers
+sentencepiece
+protobuf
