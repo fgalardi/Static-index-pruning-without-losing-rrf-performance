@@ -1,6 +1,7 @@
 import spacy
 import numpy
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM, AutoModelForCausalLM
+import torch
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM, AutoModelForCausalLM, pipeline
 from sentence_transformers import SentenceTransformer
 
 
@@ -13,11 +14,13 @@ class feature_extractor:
         #sentence paraphrase model
         self.tokenizer_paraphrase = AutoTokenizer.from_pretrained("Vamsi/T5_Paraphrase_Paws")
         self.paraphrase_model = AutoModelForSeq2SeqLM.from_pretrained("Vamsi/T5_Paraphrase_Paws")
+        self.paraphrase_pipeline = pipeline("text2text-generation", model="Vamsi/T5_Paraphrase_Paws")#se voglio usare la pipeline
         #embedding model
         self.embedding_model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
         #language model
         self.tokenizer_lm = AutoTokenizer.from_pretrained("openai-community/gpt2")
         self.lm = AutoModelForCausalLM.from_pretrained("openai-community/gpt2")
+        self.lm_pipeline = pipeline("text-generation", model="openai-community/gpt2")#se voglio usare la pipeline
 
         
     def paraphrase(self, sentence):
@@ -41,36 +44,63 @@ class feature_extractor:
             paraphrases.append(line)
         
         return paraphrases
-
-    def preretrieval_features(self, query):
-        doc = self.nlp_syntactic(query)
+    def query_embedding_norm(self, query):
         query_embedding = self.embedding_model.encode(query)
+        norm = numpy.linalg.norm(query_embedding)
+        return norm
 
-        
-#nlp = spacy.load("en_core_web_sm")
-#print(nlp.pipe_names)
-#doc = nlp("This is a sentence.")
-#for token in doc:
-    #print(token.text, token.lemma_, token.pos_, token.tag_, token.dep_,
-            #token.shape_, token.is_alpha, token.is_stop)
+    def query_embedding_variance(self,paraphrases):
+        embeddings = self.embedding_model.encode(paraphrases)
+        variance = numpy.var(embeddings, axis=0)
+        return variance
 
+    def query_length(self, query):
+        doc = self.nlp_syntactic(query)
+        return len(doc)
 
-nlp = spacy.load("en_core_web_trf")
+    def query_pos_tags(self, query):
+        doc = self.nlp_syntactic(query)
+        pos_tags = [token.pos_ for token in doc]
+        return pos_tags
 
-#for doc in nlp.pipe(["some text", "some other text"]):
-    #tokvecs = doc._.trf_data.last_hidden_layer_state.dataXd
-    #print(tokvecs.shape)
-    #print(type(tokvecs))
-#print(last_hidden.data)
+    def named_entity_recognition(self, query):
+        doc = self.nlp_syntactic(query)
+        entities = [(ent.text, ent.label_) for ent in doc.ents]
+        return entities
 
+    def numeric_terms(self,query):
+        doc = self.nlp_syntactic(query)
+        return any(token.like_num for token in doc)
+    
+    def quotes(self,query):
+        doc = self.nlp_syntactic(query)
+        return any(token.is_quote for token in doc)
+    
+    def question_types(self,query):
+        doc = self.nlp_syntactic(query)
+        return any(token.tag_ in ["WP", "WRB"] for token in doc)
+    
+    def boolean_operators(self,query):
+        doc = self.nlp_syntactic(query)
+        return any(token.text.lower() in ["and", "or", "not"] for token in doc)
+    
+    def perplexity(self, query):
+        inputs = self.tokenizer_lm(query, return_tensors="pt")
+        with torch.no_grad():
+            outputs = self.lm(**inputs, labels=inputs["input_ids"])
+            ppl = torch.exp(outputs.loss)
+        return ppl.item()
 
-query = "some other text playing"
-doc = nlp(query)
+    def vocabulary_richness(self, query):
+        doc = self.nlp_syntactic(query)
 
-X = doc._.trf_data.last_hidden_layer_state.dataXd   # (n_subtokens, 768)
-print(X.shape)   # (n_subtokens, 768)
-query_embedding = X.mean(axis=0)                    # (768,)
+        tokens = [token.lemma_.lower() for token in doc if not token.is_stop and token.is_alpha]
 
-norma = numpy.linalg.norm(query_embedding)
-print(query_embedding.shape)   # (768,)
-print(norma)
+        if len(tokens) == 0:
+            return 0
+
+        unique_tokens = set(tokens)
+        richness = len(unique_tokens) / len(tokens)
+
+        return richness
+
