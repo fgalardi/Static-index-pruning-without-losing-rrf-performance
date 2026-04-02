@@ -94,13 +94,10 @@ class feature_extractor:
     def vocabulary_richness(self, query):
         doc = self.nlp_syntactic(query)
 
-        tokens = [token.lemma_.lower() for token in doc if not token.is_stop and token.is_alpha]
+        tokens = [token.text.lower() for token in doc if token.is_alpha]
 
         if len(tokens) == 0:
             return 0
 
-        unique_tokens = set(tokens)
-        richness = len(unique_tokens) / len(tokens)
-
-        return richness
+        return len(set(tokens)) / len(tokens)
 

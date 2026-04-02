@@ -12,7 +12,7 @@ class BM25Retriever:
         
     def build_index(self, dataset_df):
         #indexing
-        indexer = pt.terrier.IterDictIndexer(str(self.index_path), overwrite=True)
+        indexer = pt.terrier.IterDictIndexer(str(self.index_path), overwrite=True, stopwords=pt.terrier.TerrierStopwords.terrier, stemmer=pt.terrier.TerrierStemmer.porter)
         indexer.index(dataset_df[["docno", "text"]].to_dict(orient="records"))
 
 
@@ -21,6 +21,6 @@ class BM25Retriever:
         index = pt.IndexFactory.of(str(self.index_path))
 
         #retriever
-        return pt.terrier.Retriever(index, wmodel="BM25",num_results=num_results)
+        return pt.terrier.Retriever(index, wmodel="BM25",num_results=num_results, stopwords=pt.terrier.TerrierStopwords.terrier, stemmer=pt.terrier.TerrierStemmer.porter)
     
     
