@@ -4,6 +4,8 @@ import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from retrieval.biencoder_retriever import BiEncoderRetriever
 from retrieval.bm25_retriever import BM25Retriever
+
+
 def generate_labels(queries_df,qrels_df, epsilon):
     semantic_retriever = BiEncoderRetriever().retriever()
     bm25_retriever = BM25Retriever().retriever()
