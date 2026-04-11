@@ -41,5 +41,5 @@ class NeuralRouter:
 
         trainer.train()
     
-    def classifier(self,query):
+    def classifier(self):
         return pipeline("query_routing", model="query_routing/routing_model")
