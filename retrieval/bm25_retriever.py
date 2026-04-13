@@ -3,6 +3,7 @@ import pyterrier as pt
 
 
 
+
 class BM25Retriever:
     def __init__(self):
         #capire come fare con i percorsi relativi

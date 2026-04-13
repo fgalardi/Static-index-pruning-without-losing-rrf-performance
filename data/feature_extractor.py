@@ -3,7 +3,11 @@ import numpy
 import torch
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM, AutoModelForCausalLM, pipeline
 from sentence_transformers import SentenceTransformer
-
+import sys
+import os
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from retrieval.bm25_retriever import BM25Retriever
+import pyterrier_qpp as qpp
 
 
 
@@ -21,6 +25,7 @@ class feature_extractor:
         self.tokenizer_lm = AutoTokenizer.from_pretrained("openai-community/gpt2")
         self.lm = AutoModelForCausalLM.from_pretrained("openai-community/gpt2")
         self.lm_pipeline = pipeline("text-generation", model="openai-community/gpt2")#se voglio usare la pipeline
+        self.retriever = BM25Retriever().retriever()
 
         
     def paraphrase(self, sentence):
@@ -100,4 +105,13 @@ class feature_extractor:
             return 0
 
         return len(set(tokens)) / len(tokens)
+
+    def nqc_score(self,query):
+        pipe = self.retriever >> qpp.NQC()
+        return pipe(query)
+    
+    def svm_score(self,query):
+        pipe = self.retriever >> qpp.SVM()
+        return pipe(query)
+
 
