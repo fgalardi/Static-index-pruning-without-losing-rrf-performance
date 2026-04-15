@@ -16,39 +16,33 @@ class feature_extractor:
         #spacy pipeline for syntactic features
         self.nlp_syntactic = spacy.load("en_core_web_sm")
         #sentence paraphrase model
-        self.tokenizer_paraphrase = AutoTokenizer.from_pretrained("Vamsi/T5_Paraphrase_Paws")
-        self.paraphrase_model = AutoModelForSeq2SeqLM.from_pretrained("Vamsi/T5_Paraphrase_Paws")
         self.paraphrase_pipeline = pipeline("text2text-generation", model="Vamsi/T5_Paraphrase_Paws")#se voglio usare la pipeline
         #embedding model
         self.embedding_model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
         #language model
         self.tokenizer_lm = AutoTokenizer.from_pretrained("openai-community/gpt2")
         self.lm = AutoModelForCausalLM.from_pretrained("openai-community/gpt2")
-        self.lm_pipeline = pipeline("text-generation", model="openai-community/gpt2")#se voglio usare la pipeline
         self.retriever = BM25Retriever().retriever()
 
         
     def paraphrase(self, sentence):
-        text =  "paraphrase: " + sentence + " </s>"
-        encoding = self.tokenizer_paraphrase.encode_plus(text,pad_to_max_length=True, return_tensors="pt")
-        input_ids, attention_masks = encoding["input_ids"], encoding["attention_mask"]
+        text = "paraphrase: " + sentence + " </s>"
 
-        outputs = self.paraphrase_model.generate(
-            input_ids=input_ids, attention_mask=attention_masks,
+        outputs = self.paraphrase_pipeline(
+            text,
             max_length=256,
             do_sample=True,
             top_k=120,
             top_p=0.95,
-            early_stopping=True,
             num_return_sequences=5
         )
 
-        paraphrases = []
-        for output in outputs:
-            line = self.tokenizer_paraphrase.decode(output, skip_special_tokens=True,clean_up_tokenization_spaces=True)
-            paraphrases.append(line)
-        
+        paraphrases = [out["generated_text"] for out in outputs]
         return paraphrases
+
+    def process_query(self, query):
+        return self.nlp_syntactic(query)
+
     def query_embedding_norm(self, query):
         query_embedding = self.embedding_model.encode(query)
         norm = numpy.linalg.norm(query_embedding)
@@ -59,34 +53,27 @@ class feature_extractor:
         variance = numpy.var(embeddings, axis=0)
         return variance
 
-    def query_length(self, query):
-        doc = self.nlp_syntactic(query)
+    def query_length(self, doc):
         return len(doc)
 
-    def query_pos_tags(self, query):
-        doc = self.nlp_syntactic(query)
+    def query_pos_tags(self, doc):
         pos_tags = [token.pos_ for token in doc]
         return pos_tags
 
-    def named_entity_recognition(self, query):
-        doc = self.nlp_syntactic(query)
+    def named_entity_recognition(self, doc):
         entities = [(ent.text, ent.label_) for ent in doc.ents]
         return entities
 
-    def numeric_terms(self,query):
-        doc = self.nlp_syntactic(query)
+    def numeric_terms(self, doc):
         return any(token.like_num for token in doc)
     
-    def quotes(self,query):
-        doc = self.nlp_syntactic(query)
+    def quotes(self, doc):
         return any(token.is_quote for token in doc)
     
-    def question_types(self,query):
-        doc = self.nlp_syntactic(query)
+    def question_types(self, doc):
         return any(token.tag_ in ["WP", "WRB"] for token in doc)
     
-    def boolean_operators(self,query):
-        doc = self.nlp_syntactic(query)
+    def boolean_operators(self, doc):
         return any(token.text.lower() in ["and", "or", "not"] for token in doc)
     
     def perplexity(self, query):
@@ -113,5 +100,35 @@ class feature_extractor:
     def svm_score(self,query):
         pipe = self.retriever >> qpp.SVM()
         return pipe(query)
+
+    
+    def features(self, queries_df):
+        rows = []
+
+        for _, row in queries_df.iterrows():
+            query = row["text"]
+
+            doc = self.process_query(query)
+            paraphrases = self.paraphrase(query)
+
+            feat = {
+                "query_length": self.query_length(doc),
+                "pos_tags": self.query_pos_tags(doc),
+                "named_entities": self.named_entity_recognition(doc),
+                "numeric_terms": self.numeric_terms(doc),
+                "quotes": self.quotes(doc),
+                "question_types": self.question_types(doc),
+                "boolean_operators": self.boolean_operators(doc),
+                "perplexity": self.perplexity(query),
+                "vocabulary_richness": self.vocabulary_richness(query),
+                "embedding_norm": self.query_embedding_norm(query),
+                "embedding_variance": self.query_embedding_variance(paraphrases),
+                "nqc_score": self.nqc_score(query),
+                "svm_score": self.svm_score(query)
+                }
+
+            rows.append(feat)
+
+        return pd.DataFrame(rows)
 
 
