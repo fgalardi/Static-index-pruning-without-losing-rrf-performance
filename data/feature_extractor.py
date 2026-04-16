@@ -107,6 +107,7 @@ class feature_extractor:
 
         for _, row in queries_df.iterrows():
             query = row["text"]
+            label = row["label"]
 
             doc = self.process_query(query)
             paraphrases = self.paraphrase(query)
@@ -124,7 +125,8 @@ class feature_extractor:
                 "embedding_norm": self.query_embedding_norm(query),
                 "embedding_variance": self.query_embedding_variance(paraphrases),
                 "nqc_score": self.nqc_score(query),
-                "svm_score": self.svm_score(query)
+                "svm_score": self.svm_score(query),
+                "label": label
                 }
 
             rows.append(feat)

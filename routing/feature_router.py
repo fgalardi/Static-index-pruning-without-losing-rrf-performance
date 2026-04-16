@@ -10,4 +10,5 @@ class FeatureRouter:
         self.model.save_model("query_routing/feature_router_model.json")
     
     def classifier(self):
-        return self.model.load_model("query_routing/feature_router_model.json")
+        self.model.load_model("query_routing/feature_router_model.json")
+        return self.model
