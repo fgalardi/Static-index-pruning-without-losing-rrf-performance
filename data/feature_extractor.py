@@ -95,11 +95,11 @@ class feature_extractor:
 
     def nqc_score(self,query):
         pipe = self.retriever >> qpp.NQC()
-        return pipe(query)
+        return pipe.search(query)
     
     def svm_score(self,query):
         pipe = self.retriever >> qpp.SVM()
-        return pipe(query)
+        return pipe.search(query)
 
     
     def features(self, queries_df):
