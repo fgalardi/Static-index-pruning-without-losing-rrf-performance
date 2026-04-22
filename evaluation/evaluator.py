@@ -9,40 +9,24 @@ from retrieval.bm25_retriever import BM25Retriever
 
 bi_encoder_retriever = BiEncoderRetriever().retriever()
 bm25_retriever = BM25Retriever().retriever()
+clf = NeuralRouter().classifier()
 
-def route_and_retrieve(inp):
-    sparse_q = inp[inp["route"] == "bm25"]
-    dense_q  = inp[inp["route"] == "semantic"]
 
-    outs = []
-    if not sparse_q.empty:
-        outs.append(bm25_retriever.transform(sparse_q))
-    if not dense_q.empty:
-        outs.append(bi_encoder_retriever.transform(dense_q))
+bm25_branch = (
+    pt.apply.generic(lambda df: df[df["route"] == "bm25"])
+    >> bm25_retriever
+)
 
-    if not outs:
-        return pd.DataFrame(columns=["qid", "docno", "score", "rank"])
+dense_branch = (
+    pt.apply.generic(lambda df: df[df["route"] == "semantic"])
+    >> bi_encoder_retriever
+)
 
-    return pd.concat(outs, ignore_index=True)
 
-conditional_retriever = pt.apply.generic(route_and_retrieve)
+query_router = pt.apply.generic(
+    lambda df: df.assign(
+        route=[p["label"] for p in clf(df["query"].tolist(), truncation=True)]
+    )
+)
 
-router_model = NeuralRouter()
-clf = router_model.classifier()
-
-def add_route(df):
-    texts = df["query"].tolist()
-    
-    preds = clf(texts, truncation=True)
-
-    # preds è lista di dict tipo:
-    # [{'label': 'bm25', 'score': 0.9}, ...]
-
-    df = df.copy()
-    df["route"] = [p["label"] for p in preds]
-    
-    return df
-
-query_router = pt.apply.generic(add_route)
-
-pipe = query_router >> conditional_retriever
+pipe = query_router >> (bm25_branch + dense_branch)

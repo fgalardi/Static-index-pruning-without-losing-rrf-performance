@@ -1,4 +1,5 @@
 import torch
+import pyterrier as pt
 from transformers import AutoTokenizer, AutoModelForSequenceClassification, TrainingArguments, Trainer, pipeline
 
 
@@ -43,3 +44,11 @@ class NeuralRouter:
     
     def classifier(self):
         return pipeline("query_routing", model="query_routing/routing_model")
+
+    def neuralRouter_transformer(self):
+        clf = self.classifier()
+        return pt.apply.generic(
+            lambda df: df.assign(
+                route=[p["label"] for p in clf(df["query"].tolist(), truncation=True)]
+            )
+        )

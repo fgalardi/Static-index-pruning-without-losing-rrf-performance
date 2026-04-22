@@ -106,13 +106,16 @@ class feature_extractor:
         rows = []
 
         for _, row in queries_df.iterrows():
-            query = row["text"]
+            qid = row["qid"]
+            query = row["query"]
             label = row["label"]
 
             doc = self.process_query(query)
             paraphrases = self.paraphrase(query)
 
             feat = {
+                "qid": qid,
+                "query": query,
                 "query_length": self.query_length(doc),
                 "pos_tags": self.query_pos_tags(doc),
                 "named_entities": self.named_entity_recognition(doc),
