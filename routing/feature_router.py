@@ -13,7 +13,7 @@ class FeatureRouter:
         self.model.load_model("query_routing/feature_router_model.json")
         return self.model
 
-    def featureRouter_transformer(self):
+    def transformer(self):
         clf = self.classifier()
         return pt.apply.generic(
             lambda df: df.assign(

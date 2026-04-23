@@ -24,7 +24,7 @@ class BM25Retriever:
         #retriever
         return pt.terrier.Retriever(index, wmodel="BM25",num_results=num_results, stopwords=pt.terrier.TerrierStopwords.terrier, stemmer=pt.terrier.TerrierStemmer.porter)
     
-    def bm25_transformer(self):
+    def transformer(self):
         retriever = self.retriever()
         return (pt.apply.generic(lambda df: df[df["route"] == "bm25"]) >> retriever)
     

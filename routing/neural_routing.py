@@ -45,7 +45,7 @@ class NeuralRouter:
     def classifier(self):
         return pipeline("query_routing", model="query_routing/routing_model")
 
-    def neuralRouter_transformer(self):
+    def transformer(self):
         clf = self.classifier()
         return pt.apply.generic(
             lambda df: df.assign(

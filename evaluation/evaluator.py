@@ -30,3 +30,17 @@ query_router = pt.apply.generic(
 )
 
 pipe = query_router >> (bm25_branch + dense_branch)
+
+class evaluator:
+    def __init__(self):
+        self.biencoder = BiEncoderRetriever()
+        self.bm25 = BM25Retriever()
+        self.neural_classifier = NeuralRouter()
+        self.feature_router = FeatureRouter()
+        self.random_retriever = pt.apply.by_query(lambda df: self.bm25.retriever()(df) if random.random() < 0.5 else self.biencoder.retriever()(df))
+        self.router_retriever = self.neural_classifier.transformer() >> (self.bm25.transformer() + self.biencoder.transformer())
+        self.bm25_retriever = self.bm25.retriever()
+        self.biencoder_retriever = self.biencoder.retriever()
+        self.lin_comb_retriever = (self.bm25_retriever + self.biencoder_retriever)
+        
+        
