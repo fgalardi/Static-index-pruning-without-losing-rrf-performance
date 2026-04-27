@@ -43,7 +43,7 @@ class NeuralRouter:
         trainer.train()
     
     def classifier(self):
-        return pipeline("query_routing", model="query_routing/routing_model")
+        return pipeline("text-classification", model="query_routing/routing_model")
 
     def transformer(self):
         clf = self.classifier()
