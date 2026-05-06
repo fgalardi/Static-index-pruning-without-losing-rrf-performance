@@ -14,7 +14,7 @@ class BM25Retriever:
     def build_index(self, dataset_df):
         #indexing
         indexer = pt.terrier.IterDictIndexer(str(self.index_path), overwrite=True, stopwords=pt.terrier.TerrierStopwords.terrier, stemmer=pt.terrier.TerrierStemmer.porter)
-        indexer.index(dataset_df[["docno", "text"]].to_dict(orient="records"))
+        indexer.index(dataset_df)
 
 
     def retriever(self,num_results=10):

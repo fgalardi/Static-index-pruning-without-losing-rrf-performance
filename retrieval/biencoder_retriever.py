@@ -17,7 +17,7 @@ class BiEncoderRetriever:
 # indexing: resta uguale
     def build_index(self, dataset_df):
         indexer = self.model.doc_encoder() >> self.index.indexer(mode="overwrite")
-        indexer.index(dataset_df.to_dict(orient="records"))
+        indexer.index(dataset_df)
 
 
    
