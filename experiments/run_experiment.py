@@ -14,12 +14,10 @@ def main():
     if not pt.java.started():
         pt.java.init()
     dataset = DatasetLoader()
-
-    small_corpus = islice(dataset.corpus_iter(), 10)
     semantic = BiEncoderRetriever()
     bm25 = BM25Retriever()
-    semantic.build_index(small_corpus)
-    bm25.build_index(small_corpus)
+    semantic.build_index(dataset.corpus_iter())
+    bm25.build_index(dataset.corpus_iter())
 
 
 if __name__ == "__main__":
