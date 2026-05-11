@@ -27,7 +27,7 @@ class DatasetLoader:
 def load_beir_dataset(dataset_name):
 
     corpus, queries, qrels = GenericDataLoader(
-        f"./data/beir/{dataset_name}"
+        f"./data/beir_datasets/{dataset_name}"
     ).load(split="test")
     return corpus, queries, qrels
 
@@ -83,5 +83,5 @@ for dataset in datasets:
 
     util.download_and_unzip(
         url,
-        out_dir="./beir"
+        out_dir="./beir_datasets"
     )
