@@ -16,12 +16,12 @@ class feature_extractor:
         #spacy pipeline for syntactic features
         self.nlp_syntactic = spacy.load("en_core_web_sm")
         #sentence paraphrase model
-        self.paraphrase_pipeline = pipeline("text2text-generation", model="./models/t5_paraphrase", tokenizer="./models/t5_paraphrase")#se voglio usare la pipeline
+        self.paraphrase_pipeline = pipeline("text2text-generation", model="./t5_paraphrase", tokenizer="./t5_paraphrase")#se voglio usare la pipeline
         #embedding model
-        self.embedding_model = SentenceTransformer("./models/all-MiniLM-L6-v2")
+        self.embedding_model = SentenceTransformer("./all-MiniLM-L6-v2")
         #language model
-        self.tokenizer_lm = AutoTokenizer.from_pretrained("./models/gpt2")
-        self.lm = AutoModelForCausalLM.from_pretrained("./models/gpt2")
+        self.tokenizer_lm = AutoTokenizer.from_pretrained("./gpt2")
+        self.lm = AutoModelForCausalLM.from_pretrained("./gpt2")
         self.retriever = BM25Retriever().retriever()
 
         

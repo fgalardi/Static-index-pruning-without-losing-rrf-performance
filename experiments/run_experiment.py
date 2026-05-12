@@ -7,7 +7,6 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from retrieval.biencoder_retriever import BiEncoderRetriever
 from retrieval.bm25_retriever import BM25Retriever
 from data.dataset_loader import DatasetLoader
-from itertools import islice
 
 
 def main():

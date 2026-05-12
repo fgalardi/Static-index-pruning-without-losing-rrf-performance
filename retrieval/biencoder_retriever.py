@@ -11,7 +11,7 @@ class BiEncoderRetriever:
     
         self.index = pyterrier_dr.FlexIndex('my_index.flex')
         #provare ad usare intfloat/e5-base-v2
-        self.model = pyterrier_dr.SBertBiEncoder("./models/e5-base-v2")
+        self.model = pyterrier_dr.SBertBiEncoder("./e5-base-v2")
         #self.model = pyterrier_dr.SBertBiEncoder('sentence-transformers/all-MiniLM-L6-v2')
 
 # indexing: resta uguale

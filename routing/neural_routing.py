@@ -6,8 +6,8 @@ from transformers import AutoTokenizer, AutoModelForSequenceClassification, Trai
 
 class NeuralRouter:
     def __init__(self):
-        self.tokenizer = AutoTokenizer.from_pretrained("./models/distilbert-router-base")
-        self.model = AutoModelForSequenceClassification.from_pretrained("./models/distilbert-router-base")
+        self.tokenizer = AutoTokenizer.from_pretrained("./distilbert-router-base")
+        self.model = AutoModelForSequenceClassification.from_pretrained("./distilbert-router-base")
 
 
     def train(self,train_dataset,eval_dataset):
@@ -42,7 +42,7 @@ class NeuralRouter:
         trainer.save_model("query_routing/routing_model")
     
     def classifier(self):
-        return pipeline("text-classification", model="query_routing/routing_model", tokenizer="./models/distilbert-router-base")
+        return pipeline("text-classification", model="query_routing/routing_model", tokenizer="./distilbert-router-base")
 
     def transformer(self):
         clf = self.classifier()
