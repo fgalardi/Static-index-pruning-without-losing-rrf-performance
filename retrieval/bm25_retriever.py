@@ -22,7 +22,7 @@ class BM25Retriever:
         index = pt.IndexFactory.of(str(self.index_path))
 
         #retriever
-        return pt.terrier.Retriever(index, wmodel="BM25",num_results=num_results, stopwords=pt.terrier.TerrierStopwords.terrier, stemmer=pt.terrier.TerrierStemmer.porter)
+        return pt.terrier.Retriever(index, wmodel="BM25",num_results=num_results)
     
     def transformer(self):
         retriever = self.retriever()

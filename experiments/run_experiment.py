@@ -4,19 +4,11 @@ import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from retrieval.biencoder_retriever import BiEncoderRetriever
-from retrieval.bm25_retriever import BM25Retriever
-from data.dataset_loader import DatasetLoader
+from data.feature_extractor import feature_extractor
 
 
 def main():
-    if not pt.java.started():
-        pt.java.init()
-    dataset = DatasetLoader()
-    semantic = BiEncoderRetriever()
-    bm25 = BM25Retriever()
-    semantic.build_index(dataset.corpus_iter())
-    bm25.build_index(dataset.corpus_iter())
+    
 
 
 if __name__ == "__main__":
