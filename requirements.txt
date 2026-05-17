@@ -1,6 +1,7 @@
 pyterrier
 torch
 pyterrier_dr
+pyterrier_qpp
 ir_datasets
 ir-measures
 pytrec-eval-terrier
