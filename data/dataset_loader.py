@@ -11,9 +11,51 @@ load_dotenv()
 def load_beir_dataset(dataset_name):
 
     corpus, queries, qrels = GenericDataLoader(
-        f"./data/beir_datasets/{dataset_name}"
+        f"../data/beir_datasets/{dataset_name}"
     ).load(split="test")
     return corpus, queries, qrels
+
+
+from pathlib import Path
+import pandas as pd
+
+
+def load_msmarco_corpus(path):
+
+    return pd.read_csv(
+        path,
+        sep="\t",
+        names=["docno", "text"],
+        dtype=str,
+        compression="infer",
+    )
+
+
+def load_msmarco_queries(path):
+
+    return pd.read_csv(
+        path,
+        sep="\t",
+        names=["qid", "query"],
+        dtype=str,
+        compression="infer",
+    )
+
+
+def load_msmarco_qrels(path):
+
+    return pd.read_csv(
+        path,
+        sep="\t",
+        names=["qid", "docno", "label"],
+        dtype={
+            "qid": str,
+            "docno": str,
+            "label": int,
+        },
+        compression="infer",
+    ).assign(iteration="0")
+
 
 
 
