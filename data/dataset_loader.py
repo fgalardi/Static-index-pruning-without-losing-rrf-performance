@@ -3,8 +3,8 @@ from beir import util
 from beir.datasets.data_loader import GenericDataLoader
 
 #da fare quando voglio usare i dataset di ir_datasets già scaricati
-from dotenv import load_dotenv
-load_dotenv()
+#from dotenv import load_dotenv
+#load_dotenv()
 
 
 
@@ -58,7 +58,7 @@ def load_msmarco_qrels(path):
 
 
 
-
+"""
 if not pt.java.started():
     pt.java.init()
 
@@ -111,6 +111,6 @@ for dataset in datasets:
         url,
         out_dir="./beir_datasets"
     )
-
+"""
 
      

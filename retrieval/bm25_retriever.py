@@ -1,5 +1,9 @@
 from pathlib import Path
 import pyterrier as pt
+import sys
+import os
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from data.dataset_loader import load_msmarco_corpus, load_msmarco_queries, load_msmarco_qrels
 
 
 
@@ -14,7 +18,7 @@ class BM25Retriever:
     def build_index(self, dataset_df):
         #indexing
         indexer = pt.terrier.IterDictIndexer(str(self.index_path), overwrite=True, stopwords=pt.terrier.TerrierStopwords.terrier, stemmer=pt.terrier.TerrierStemmer.porter)
-        indexer.index(dataset_df)
+        indexer.index(dataset_df.to_dict(orient="records"))
 
 
     def retriever(self,num_results=10):
@@ -29,3 +33,12 @@ class BM25Retriever:
         return (pt.apply.generic(lambda df: df[df["route"] == "bm25"]) >> retriever)
     
     
+def main():
+    bm25 = BM25Retriever()
+    path = Path("/data/collections/MSMARCO/passage/collection.tsv")
+    corpus = load_msmarco_corpus(path)
+    bm25.build_index(corpus)
+
+if __name__ == "__main__":
+    main()
+

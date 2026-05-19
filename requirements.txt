@@ -6,8 +6,10 @@ ir_datasets
 ir-measures
 pytrec-eval-terrier
 faiss-cpu
+faiss-gpu
 spacy
 transformers
 sentence-transformers
 sentencepiece
 protobuf
+beir
