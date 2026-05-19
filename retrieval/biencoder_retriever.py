@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from data.dataset_loader import load_msmarco_corpus, load_msmarco_queries, load_msmarco_qrels
+from data.dataset_loader import load_msmarco_corpus
 
 
 class BiEncoderRetriever:
@@ -25,7 +25,7 @@ class BiEncoderRetriever:
 
    
 # retrieval con FAISS HNSW
-    def retriever(self,num_results=10):
+    def retriever(self,num_results):
         #return self.model.query_encoder() >> self.index.retriever(num_results=num_results)
 
 # da usare in ambiente linux con wsl

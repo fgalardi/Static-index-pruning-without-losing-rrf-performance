@@ -47,14 +47,15 @@ def load_msmarco_qrels(path):
     return pd.read_csv(
         path,
         sep="\t",
-        names=["qid", "docno", "label"],
+        names=["qid", "iteration", "docno", "label"],
         dtype={
             "qid": str,
+            "iteration": str,
             "docno": str,
             "label": int,
         },
         compression="infer",
-    ).assign(iteration="0")
+    )
 
 
 

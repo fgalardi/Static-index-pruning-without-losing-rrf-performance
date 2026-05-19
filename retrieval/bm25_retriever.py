@@ -3,7 +3,7 @@ import pyterrier as pt
 import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from data.dataset_loader import load_msmarco_corpus, load_msmarco_queries, load_msmarco_qrels
+from data.dataset_loader import load_msmarco_corpus
 
 
 
@@ -21,7 +21,7 @@ class BM25Retriever:
         indexer.index(dataset_df.to_dict(orient="records"))
 
 
-    def retriever(self,num_results=10):
+    def retriever(self,num_results):
         #loading index
         index = pt.IndexFactory.of(str(self.index_path))
 
