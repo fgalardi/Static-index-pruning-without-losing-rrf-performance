@@ -31,8 +31,8 @@ class BiEncoderRetriever:
 # da usare in ambiente linux con wsl
         return self.model.query_encoder() >> self.index.faiss_hnsw_retriever(num_results=num_results)
 
-    def transformer(self):
-        retriever = self.retriever()
+    def transformer(self,num_results):
+        retriever = self.retriever(num_results)
         return (pt.apply.generic(lambda df: df[df["route"] == "semantic"]) >> retriever)
 
 

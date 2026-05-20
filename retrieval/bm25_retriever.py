@@ -4,9 +4,14 @@ import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.dataset_loader import load_msmarco_corpus
+import re
 
-
-
+def clean_terrier_query(q):
+    q = str(q)
+    q = q.replace(":", " ")
+    q = re.sub(r"[^A-Za-z0-9\s]", " ", q)
+    q = re.sub(r"\s+", " ", q).strip()
+    return q
 
 class BM25Retriever:
     def __init__(self):
@@ -26,10 +31,10 @@ class BM25Retriever:
         index = pt.IndexFactory.of(str(self.index_path))
 
         #retriever
-        return pt.terrier.Retriever(index, wmodel="BM25",num_results=num_results)
+        return (pt.apply.query(clean_terrier_query) >> pt.terrier.Retriever(index, wmodel="BM25",num_results=num_results))
     
-    def transformer(self):
-        retriever = self.retriever()
+    def transformer(self,num_results):
+        retriever = self.retriever(num_results)
         return (pt.apply.generic(lambda df: df[df["route"] == "bm25"]) >> retriever)
     
     
