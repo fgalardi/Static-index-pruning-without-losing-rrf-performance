@@ -13,3 +13,4 @@ sentence-transformers
 sentencepiece
 protobuf
 beir
+vllm
