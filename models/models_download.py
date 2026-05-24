@@ -1,5 +1,6 @@
 from transformers import AutoTokenizer, AutoModelForCausalLM, AutoModelForSeq2SeqLM, AutoModelForSequenceClassification
 from sentence_transformers import SentenceTransformer
+from huggingface_hub import snapshot_download
 
 
 
@@ -48,3 +49,10 @@ AutoModelForSequenceClassification.from_pretrained(
     id2label=id2label,
     label2id=label2id
 ).save_pretrained("./distilbert-router-base")
+
+
+
+snapshot_download(
+    repo_id="Qwen/Qwen3-32B-AWQ",
+    local_dir="./Qwen3-32B-AWQ"
+)
