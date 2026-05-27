@@ -31,6 +31,18 @@ def main():
     labeled_queries = generate_labels(queries_df, qrels_df, epsilon)
     labeled_queries.to_parquet("./labeled_queries.parquet", index=False)
 
+
+
+    path_queries = Path("/data/collections/MSMARCO/passage/queries.dev.tsv")
+    path_qrels = Path("/data/collections/MSMARCO/passage/qrels.dev.tsv")
+    queries_df = load_msmarco_queries(path_queries)
+    qrels_df = load_msmarco_qrels(path_qrels)
+    valid_qids = set(qrels_df["qid"].unique())
+    queries_df = queries_df[queries_df["qid"].isin(valid_qids)]
+    epsilon = 0.05
+    labeled_queries = generate_labels(queries_df, qrels_df, epsilon)
+    labeled_queries.to_parquet("./labeled_queries_dev.parquet", index=False)
+
 if __name__ == "__main__":
     main()
 
