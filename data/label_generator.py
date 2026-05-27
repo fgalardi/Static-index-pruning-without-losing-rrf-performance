@@ -12,7 +12,7 @@ def generate_labels(queries_df,qrels_df, epsilon):
     semantic_retriever = BiEncoderRetriever().retriever(10)
     bm25_retriever = BM25Retriever().retriever(10)
     results_df = pt.Experiment([semantic_retriever, bm25_retriever], queries_df, qrels_df, eval_metrics=["ndcg_cut_10"], names=["semantic", "bm25"], perquery=True)
-    aggregate = results_df.pivot(index="qid", columns="name", values="ndcg_cut_10").reset_index()
+    aggregate = results_df.pivot(index="qid", columns="name", values="value").reset_index()
     aggregate["label"] = (aggregate["semantic"] > (aggregate["bm25"]) + epsilon).map({
         True: "semantic",
         False: "bm25"
