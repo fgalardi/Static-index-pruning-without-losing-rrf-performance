@@ -1,6 +1,25 @@
 import torch
 import pyterrier as pt
-from transformers import AutoTokenizer, AutoModelForSequenceClassification, TrainingArguments, Trainer, pipeline
+import numpy as np
+import evaluate
+import pandas as pd
+from datasets import Dataset
+from transformers import AutoTokenizer, AutoModelForSequenceClassification, TrainingArguments, Trainer, pipeline, DataCollatorWithPadding
+
+id2label = {0: "bm25", 1: "semantic"}
+label2id = {"bm25": 0, "semantic": 1}
+
+accuracy = evaluate.load("accuracy")
+f1 = evaluate.load("f1")
+
+def compute_metrics(eval_pred):
+    logits, labels = eval_pred
+    preds = np.argmax(logits, axis=-1)
+
+    return {
+                "accuracy": accuracy.compute(predictions=preds, references=labels)["accuracy"],
+                "f1": f1.compute(predictions=preds, references=labels, average="weighted")["f1"],
+            }
 
 
 
@@ -8,22 +27,31 @@ class NeuralRouter:
     def __init__(self):
         self.tokenizer = AutoTokenizer.from_pretrained("./distilbert-router-base")
         self.model = AutoModelForSequenceClassification.from_pretrained("./distilbert-router-base")
+        self.data_collator = DataCollatorWithPadding(
+            tokenizer=self.tokenizer
+        )
 
 
     def train(self,train_dataset,eval_dataset):
         for param in self.model.distilbert.parameters():
             param.requires_grad = False
 
+        for param in self.model.distilbert.transformer.layer[-1].parameters():
+            param.requires_grad = True
+
 
         training_args = TrainingArguments(
             output_dir="query_routing/routing_model",
-            learning_rate=1e-3,   # spesso più alto se alleni solo la head
-            per_device_train_batch_size=16,
-            per_device_eval_batch_size=16,
-            num_train_epochs=2,
+            learning_rate=5e-4,   # spesso più alto se alleni solo la head
+            lr_scheduler_type="cosine",
+            warmup_ratio=0.05,
+            per_device_train_batch_size=64,
+            per_device_eval_batch_size=128,
+            num_train_epochs=10,
             weight_decay=0.01,
             eval_strategy="epoch",
             save_strategy="epoch",
+            logging_steps=200,
             load_best_model_at_end=True,
             push_to_hub=False,    
         )
@@ -34,15 +62,15 @@ class NeuralRouter:
             train_dataset=train_dataset,
             eval_dataset=eval_dataset,
             processing_class=self.tokenizer,
-            data_collator=data_collator,
+            data_collator=self.data_collator,
             compute_metrics=compute_metrics,
         )
 
         trainer.train()
-        trainer.save_model("query_routing/routing_model")
+        trainer.save_model("./routing_model_neural")
     
     def classifier(self):
-        return pipeline("text-classification", model="query_routing/routing_model", tokenizer="./distilbert-router-base")
+        return pipeline("text-classification", model="./routing_model_neural", tokenizer=self.tokenizer)
 
     def transformer(self):
         clf = self.classifier()
@@ -51,3 +79,27 @@ class NeuralRouter:
                 route=[p["label"] for p in clf(df["query"].tolist(), truncation=True)]
             )
         )
+
+def main():
+    router = NeuralRouter()
+    train_dataset = Dataset.from_parquet("./labeled_queries.parquet").remove_columns(["qid"]).rename_column("label", "labels").map(lambda x: {"labels": label2id[x["labels"]]}).map(
+        lambda batch: router.tokenizer(
+            batch["query"],
+            truncation=True
+        ),
+        batched=True
+    )
+    eval_dataset = Dataset.from_parquet("./labeled_queries_dev.parquet").remove_columns(["qid"]).rename_column("label", "labels").map(
+        lambda x: {"labels": label2id[x["labels"]]}
+    ).map(
+        lambda batch: router.tokenizer(
+            batch["query"],
+            truncation=True
+        ),
+        batched=True
+    )
+    router.train(train_dataset, eval_dataset)
+
+
+if __name__ == "__main__":
+    main()
