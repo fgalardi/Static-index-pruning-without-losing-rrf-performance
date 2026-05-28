@@ -34,24 +34,26 @@ class NeuralRouter:
 
     def train(self,train_dataset,eval_dataset):
         for param in self.model.distilbert.parameters():
-            param.requires_grad = False
-
-        for param in self.model.distilbert.transformer.layer[-1].parameters():
             param.requires_grad = True
+
+        #for param in self.model.distilbert.transformer.layer[-1].parameters():
+            #param.requires_grad = True
 
 
         training_args = TrainingArguments(
             output_dir="query_routing/routing_model",
-            learning_rate=5e-4,   # spesso più alto se alleni solo la head
+            learning_rate=2e-5,   # spesso più alto se alleni solo la head
             lr_scheduler_type="cosine",
             warmup_ratio=0.05,
             per_device_train_batch_size=64,
             per_device_eval_batch_size=128,
-            num_train_epochs=10,
+            num_train_epochs=3,
             weight_decay=0.01,
             eval_strategy="epoch",
             save_strategy="epoch",
             logging_steps=200,
+            fp16=True,
+            metric_for_best_model="accuracy",
             load_best_model_at_end=True,
             push_to_hub=False,    
         )
