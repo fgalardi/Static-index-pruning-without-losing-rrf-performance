@@ -26,6 +26,9 @@ class BM25Retriever:
         indexer.index(dataset_df.to_dict(orient="records"))
 
 
+    def index(self):
+        return pt.IndexFactory.of(str(self.index_path))
+    
     def retriever(self,num_results):
         #loading index
         index = pt.IndexFactory.of(str(self.index_path))

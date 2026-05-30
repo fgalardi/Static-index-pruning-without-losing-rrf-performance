@@ -10,6 +10,7 @@ from retrieval.bm25_retriever import BM25Retriever
 from collections import Counter
 import pyterrier_qpp as qpp
 import pandas as pd
+import math
 
 
 
@@ -23,9 +24,48 @@ embedding_model = SentenceTransformer("./all-MiniLM-L6-v2")
 #language model
 tokenizer_lm = AutoTokenizer.from_pretrained("./gpt2")
 lm = AutoModelForCausalLM.from_pretrained("./gpt2")
+index = BM25Retriever().index()
 retriever = BM25Retriever().retriever()
 
-        
+
+
+def get_idf_term(term):
+    
+    df = index.getLexicon()[term].getDocumentFrequency()
+    N = index.getCollectionStatistics().getNumberOfDocuments()
+    return math.log((N + 1) / (df + 1))
+
+def idf_features(doc):
+    terms = [t.text.lower() for t in doc if t.is_alpha and not t.is_stop]
+
+
+    idfs = numpy.array([_get_idf(t) for t in terms])
+
+    return {
+        "avg_idf": float(idfs.mean()),
+        "max_idf": float(idfs.max()),
+        "min_idf": float(idfs.min()),
+        "idf_variance": float(idfs.var())
+    }
+
+def noun_phrase_density(doc):
+    noun_phrase_tokens = sum(len(chunk) for chunk in doc.noun_chunks)
+    return noun_phrase_tokens / len(doc)
+
+
+def semantic_density(doc):
+    content_pos = {"NOUN", "PROPN", "VERB", "ADJ", "ADV"}
+    return sum(1 for token in doc if token.pos_ in content_pos) / len(doc)
+
+def token_distribution_entropy(doc):
+    tokens = [token.text.lower() for token in doc if token.is_alpha]
+
+    counts = Counter(tokens)
+    total = len(tokens)
+
+    return -sum((c / total) * math.log(c / total) for c in counts.values())
+
+
 def paraphrase(sentence):
     text = "paraphrase: " + sentence + " </s>"
 
@@ -151,11 +191,15 @@ def features(queries_df):
             "embedding_variance": query_embedding_variance(paraphrases),
             "nqc_score": nqc_score(query),
             "svm_score": svm_score(query),
+            "noun_phrase_density": noun_phrase_density(doc),
+            "semantic_density": semantic_density(doc),
+            "token_distribution_entropy": token_distribution_entropy(doc),
             "label": label
             }
 
         feat.update(pos_tag_features(doc))
         feat.update(entity_features(doc))
+        feat.update(idf_features(doc))
 
         rows.append(feat)
 
