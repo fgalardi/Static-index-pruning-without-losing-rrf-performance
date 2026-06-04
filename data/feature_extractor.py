@@ -25,8 +25,16 @@ embedding_model = SentenceTransformer("./all-MiniLM-L6-v2")
 tokenizer_lm = AutoTokenizer.from_pretrained("./gpt2")
 lm = AutoModelForCausalLM.from_pretrained("./gpt2")
 index = BM25Retriever().index()
-retriever = BM25Retriever().retriever()
+retriever = BM25Retriever().retriever(10)
 
+
+def post_retrieval_features(query):
+    results = retriever.search(query)
+    scores = results["score"].astype(float).values
+    return {
+        "score_gap" : scores[0]-scores[1] if len(scores) > 1 else 0,
+        "score_variance": scores.var() if len(scores) > 0 else 0
+    }
 
 
 def get_idf_term(term):
@@ -39,7 +47,7 @@ def idf_features(doc):
     terms = [t.text.lower() for t in doc if t.is_alpha and not t.is_stop]
 
 
-    idfs = numpy.array([_get_idf(t) for t in terms])
+    idfs = numpy.array([_get_idf_term(t) for t in terms])
 
     return {
         "avg_idf": float(idfs.mean()),
@@ -200,6 +208,7 @@ def features(queries_df):
         feat.update(pos_tag_features(doc))
         feat.update(entity_features(doc))
         feat.update(idf_features(doc))
+        feat.update(post_retrieval_features(query))
 
         rows.append(feat)
 
