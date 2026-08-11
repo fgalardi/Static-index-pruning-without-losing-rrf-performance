@@ -7,6 +7,7 @@ import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from retrieval.bm25_retriever import BM25Retriever
+from retrieval.qpptk_index_adapter import compute_clarity_nqc
 from collections import Counter
 import pyterrier_qpp as qpp
 import pandas as pd
@@ -24,16 +25,25 @@ embedding_model = SentenceTransformer("./all-MiniLM-L6-v2")
 #language model
 tokenizer_lm = AutoTokenizer.from_pretrained("./gpt2")
 lm = AutoModelForCausalLM.from_pretrained("./gpt2")
-index = BM25Retriever().index()
-retriever = BM25Retriever().retriever(10)
+bm25_retriever = BM25Retriever()
+index = bm25_retriever.index()
+retriever = bm25_retriever.retriever(10)
 
 
-def post_retrieval_features(query):
+def post_retrieval_features(qid, query):
     results = retriever.search(query)
     scores = results["score"].astype(float).values
+
+    # Clarity and NQC computed via qpptk's reference implementation
+    # (see retrieval/qpptk_index_adapter.py), operating on the same BM25
+    # index/results without modifying the original index.
+    qpp_scores = compute_clarity_nqc(qid, query, results, bm25_retriever.index_path)
+
     return {
-        "score_gap" : scores[0]-scores[1] if len(scores) > 1 else 0,
-        "score_variance": scores.var() if len(scores) > 0 else 0
+        "score_gap": scores[0] - scores[1] if len(scores) > 1 else 0,
+        "score_variance": scores.var() if len(scores) > 0 else 0,
+        "clarity": qpp_scores["clarity"],
+        "nqc": qpp_scores["nqc"],
     }
 
 
@@ -197,7 +207,6 @@ def features(queries_df):
             "vocabulary_richness": vocabulary_richness(query),
             "embedding_norm": query_embedding_norm(query),
             "embedding_variance": query_embedding_variance(paraphrases),
-            "nqc_score": nqc_score(query),
             "svm_score": svm_score(query),
             "noun_phrase_density": noun_phrase_density(doc),
             "semantic_density": semantic_density(doc),
@@ -208,7 +217,7 @@ def features(queries_df):
         feat.update(pos_tag_features(doc))
         feat.update(entity_features(doc))
         feat.update(idf_features(doc))
-        feat.update(post_retrieval_features(query))
+        feat.update(post_retrieval_features(qid, query))
 
         rows.append(feat)
 
