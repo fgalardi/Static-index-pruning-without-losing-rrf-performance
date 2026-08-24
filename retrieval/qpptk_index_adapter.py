@@ -67,6 +67,7 @@ its own DB index and are irrelevant to the code in this file, but the config
 loader requires the keys to be present and `root_dir` to exist.
 """
 import logging
+import math
 import os
 from collections import Counter
 from pathlib import Path
@@ -205,11 +206,47 @@ def _build_results_vec(pt_results_df):
                     dtype=object)
 
 
-def compute_clarity_nqc(qid, query_text, pt_results_df, terrier_index_dir,
-                        nqc_list_size=None, clarity_list_size=None, clarity_fb_terms=None):
+def _idf(df, n_docs):
+    return math.log((n_docs + 1) / (df + 1))
+
+
+def _avg_prf_idf(qpp_index, p_w_rm):
     """
-    Computes Clarity and NQC for a single query using qpptk's reference
-    implementation, on top of the existing BM25 index/results.
+    Average IDF of the pseudo-relevance-feedback (PRF) expansion terms in
+    `p_w_rm` (a qpptk RM array with 'term_id'/'term_score' fields, as
+    returned by LocalManagerRetrieval.generate_rm/rm_construction). Reuses
+    qpptk's term-id -> term string reverse mapping that IndexTerrier builds
+    while indexing the full postings matrix.
+    """
+    reverse_mapping = qpp_index.terms_mapping_in_mat.get("reverse_mapping")
+    if not reverse_mapping or len(p_w_rm) == 0:
+        return None
+    n_docs = qpp_index.number_of_docs
+    idfs = []
+    for term_id in p_w_rm["term_id"]:
+        term = reverse_mapping[int(term_id)]
+        term_record = qpp_index.get_term_record(term)
+        if term_record is None:
+            continue
+        idfs.append(_idf(term_record.df, n_docs))
+    return float(np.mean(idfs)) if idfs else None
+
+
+def compute_post_retrieval_qpp_features(qid, query_text, pt_results_df, terrier_index_dir,
+                                        nqc_list_size=None, clarity_list_size=None, clarity_fb_terms=None):
+    """
+    Computes Clarity, NQC and PRF-IDF for a single query using qpptk's
+    reference implementation, on top of the existing BM25 index/results.
+
+    PRF-IDF ("idf of pseudo-relevance docs"): treats the retrieved
+    `pt_results_df` documents as pseudo-relevant (the standard PRF
+    assumption also underlying Clarity/NQC themselves), builds the same RM1
+    relevance model used for Clarity from them, and averages the corpus IDF
+    of its top `clarity_fb_terms` expansion terms. It's the post-retrieval,
+    PRF-expanded counterpart of the query-side avg_idf in
+    feature_extractor.idf_features -- same IDF formula
+    (log((N+1)/(df+1))), but computed over terms characteristic of the
+    pseudo-relevant document set instead of the raw query terms.
 
     :param qid: any string/id, only used as an internal dict key
     :param query_text: the raw query string (will be tokenized/stemmed to match the index)
@@ -220,14 +257,15 @@ def compute_clarity_nqc(qid, query_text, pt_results_df, terrier_index_dir,
     :param nqc_list_size / clarity_list_size / clarity_fb_terms: override the
         qpptk config.toml defaults (nqc_list_size=100, clarity_list_size=1000,
         clarity_fb_terms=100 by default); automatically capped to the number
-        of retrieved documents you actually have.
-    :return: {'clarity': float or None, 'nqc': float or None}
+        of retrieved documents you actually have. clarity_fb_terms also
+        controls how many PRF expansion terms prf_idf averages over.
+    :return: {'clarity': float or None, 'nqc': float or None, 'prf_idf': float or None}
     """
-    result = {"clarity": None, "nqc": None}
+    result = {"clarity": None, "nqc": None, "prf_idf": None}
     try:
         pt_results_df = pt_results_df.sort_values("rank")
         if len(pt_results_df) < 2:
-            logger.warning(f"qid={qid}: fewer than 2 retrieved docs, skipping clarity/nqc")
+            logger.warning(f"qid={qid}: fewer than 2 retrieved docs, skipping post-retrieval QPP features")
             return result
 
         qpp_index = get_qpp_index(terrier_index_dir)
@@ -235,7 +273,7 @@ def compute_clarity_nqc(qid, query_text, pt_results_df, terrier_index_dir,
         term_weights = tokenizer.tokenize_query(query_text)
         in_vocab_terms = {t: w for t, w in term_weights.items() if qpp_index.get_term_record(t)}
         if not in_vocab_terms:
-            logger.warning(f"qid={qid}: all query terms are out-of-vocabulary, skipping clarity/nqc")
+            logger.warning(f"qid={qid}: all query terms are out-of-vocabulary, skipping post-retrieval QPP features")
             return result
 
         query_obj = _SingleQueryContainer(term_weights)
@@ -250,10 +288,14 @@ def compute_clarity_nqc(qid, query_text, pt_results_df, terrier_index_dir,
         ret = LocalManagerRetrieval(index_obj=qpp_index, query_obj=query_obj, qid=qid)
         results_vec = _build_results_vec(pt_results_df)
         clarity_n = min(clarity_list_size or Config.CLARITY_LIST_SIZE, len(results_vec))
+        # Same RM (pseudo-relevance model over the top clarity_n "relevant"
+        # docs) feeds both clarity and prf_idf below.
         p_w_rm = ret.generate_rm(results_vec[:clarity_n])
         fb_terms = min(clarity_fb_terms or Config.CLARITY_FB_TERMS, len(p_w_rm))
         if fb_terms > 0:
-            result["clarity"] = float(post.calc_clarity(p_w_rm[:fb_terms]))
+            top_terms = p_w_rm[:fb_terms]
+            result["clarity"] = float(post.calc_clarity(top_terms))
+            result["prf_idf"] = _avg_prf_idf(qpp_index, top_terms)
     except Exception:
-        logger.exception(f"qid={qid}: failed to compute clarity/nqc, returning None")
+        logger.exception(f"qid={qid}: failed to compute post-retrieval QPP features, returning None")
     return result

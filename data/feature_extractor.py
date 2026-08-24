@@ -7,9 +7,12 @@ import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from retrieval.bm25_retriever import BM25Retriever
-from retrieval.qpptk_index_adapter import compute_clarity_nqc
+from retrieval.qpptk_index_adapter import compute_post_retrieval_qpp_features
+# Column names / feature groups live in the lightweight data.feature_groups
+# module so that ablation.py & feature_router.py can import them without
+# loading spacy/GPT-2/T5/the BM25 index. Re-exported here for convenience.
+from data.feature_groups import FEATURE_GROUPS, NON_FEATURE_COLUMNS
 from collections import Counter
-import pyterrier_qpp as qpp
 import pandas as pd
 import math
 
@@ -34,16 +37,18 @@ def post_retrieval_features(qid, query):
     results = retriever.search(query)
     scores = results["score"].astype(float).values
 
-    # Clarity and NQC computed via qpptk's reference implementation
+    # Clarity, NQC and PRF-IDF computed via qpptk's reference implementation
     # (see retrieval/qpptk_index_adapter.py), operating on the same BM25
-    # index/results without modifying the original index.
-    qpp_scores = compute_clarity_nqc(qid, query, results, bm25_retriever.index_path)
+    # index/results without modifying the original index. All three treat
+    # the retrieved docs as pseudo-relevant (standard PRF assumption).
+    qpp_scores = compute_post_retrieval_qpp_features(qid, query, results, bm25_retriever.index_path)
 
     return {
         "score_gap": scores[0] - scores[1] if len(scores) > 1 else 0,
         "score_variance": scores.var() if len(scores) > 0 else 0,
         "clarity": qpp_scores["clarity"],
         "nqc": qpp_scores["nqc"],
+        "prf_idf": qpp_scores["prf_idf"],
     }
 
 
@@ -57,7 +62,7 @@ def idf_features(doc):
     terms = [t.text.lower() for t in doc if t.is_alpha and not t.is_stop]
 
 
-    idfs = numpy.array([_get_idf_term(t) for t in terms])
+    idfs = numpy.array([get_idf_term(t) for t in terms])
 
     return {
         "avg_idf": float(idfs.mean()),
@@ -154,14 +159,6 @@ def vocabulary_richness(query):
 
     return len(set(tokens)) / len(tokens)
 
-def nqc_score(query):
-    pipe = retriever >> qpp.NQC()
-    return pipe.search(query)
-
-def svm_score(query):
-    pipe = retriever >> qpp.SVM()
-    return pipe.search(query)
-
 def entity_features(doc):
     counts = Counter(ent.label_ for ent in doc.ents)
     return {
@@ -207,7 +204,6 @@ def features(queries_df):
             "vocabulary_richness": vocabulary_richness(query),
             "embedding_norm": query_embedding_norm(query),
             "embedding_variance": query_embedding_variance(paraphrases),
-            "svm_score": svm_score(query),
             "noun_phrase_density": noun_phrase_density(doc),
             "semantic_density": semantic_density(doc),
             "token_distribution_entropy": token_distribution_entropy(doc),

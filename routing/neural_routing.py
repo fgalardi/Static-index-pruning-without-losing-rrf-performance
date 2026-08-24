@@ -1,4 +1,3 @@
-import torch
 import pyterrier as pt
 import numpy as np
 import evaluate
@@ -21,26 +20,6 @@ def compute_metrics(eval_pred):
                 "accuracy": accuracy.compute(predictions=preds, references=labels)["accuracy"],
                 "f1": f1.compute(predictions=preds, references=labels, average="weighted")["f1"],
             }
-
-
-class WeightedTrainer(Trainer):
-    def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
-        labels = inputs.pop("labels")
-
-        outputs = model(**inputs)
-        logits = outputs.logits
-
-        weights = torch.tensor(
-            [1.0, 320000 / 192000],
-            device=logits.device
-        )
-
-        loss_fn = torch.nn.CrossEntropyLoss(weight=weights)
-
-        loss = loss_fn(logits, labels)
-
-        return (loss, outputs) if return_outputs else loss
-
 
 
 class NeuralRouter:
@@ -78,7 +57,7 @@ class NeuralRouter:
             push_to_hub=False,    
         )
 
-        trainer = WeightedTrainer(
+        trainer = Trainer(
             model=self.model,
             args=training_args,
             train_dataset=train_dataset,
