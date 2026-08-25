@@ -1,4 +1,5 @@
 import pyterrier_dr
+import pyterrier as pt
 from pathlib import Path
 import sys
 import os
