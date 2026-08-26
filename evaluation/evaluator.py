@@ -1,12 +1,15 @@
 import pyterrier as pt
+import pyterrier_alpha as pta
 import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from routing.feature_router import FeatureRouter
 from routing.neural_routing import NeuralRouter
+from routing.prompt_based_router import PromptBasedRouter
+from routing.oracle_router import OracleRouter
 from retrieval.biencoder_retriever import BiEncoderRetriever
 from retrieval.bm25_retriever import BM25Retriever
-from data.feature_groups import NON_FEATURE_COLUMNS, encode_labels
+from data.feature_groups import LABEL2ID, NON_FEATURE_COLUMNS, encode_labels
 import random
 from scipy.stats import shapiro, ttest_rel, wilcoxon
 from sklearn.metrics import f1_score, accuracy_score
@@ -17,6 +20,17 @@ import time
 # truth was defined under.
 NUM_RESULTS = 10
 
+# Candidate-pool depth retrieved by each arm *before* RRF merges them; the
+# fused list is then cut back to NUM_RESULTS. Kept equal to NUM_RESULTS for
+# now to avoid extra bi-encoder cost, but note that fusing two top-10 lists
+# gives RRF very little to work with (the two lists barely overlap at that
+# depth). Raising this to 100/1000 is the single change that would most
+# improve the fusion baseline.
+FUSION_POOL_SIZE = 100
+
+# Standard RRF constant from Cormack et al. (SIGIR'09).
+RRF_K = 60
+
 
 class evaluator:
     def __init__(self, router):
@@ -26,6 +40,14 @@ class evaluator:
         self.neuralrouter = NeuralRouter()
 
         self.featurerouter = FeatureRouter()
+
+        # Cheap to construct: the 32B model is only loaded on first use
+        # (see PromptBasedRouter.llm).
+        self.promptrouter = PromptBasedRouter()
+
+        # Not a real router: reads the ground-truth label to give the
+        # upper bound of routing. See OracleRouter's docstring.
+        self.oracle = OracleRouter()
 
         self.bm25_retriever = self.bm25.retriever(NUM_RESULTS)
         self.biencoder_retriever = self.biencoder.retriever(NUM_RESULTS)
@@ -39,7 +61,21 @@ class evaluator:
             self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
         self.featurerouter_retriever = self.featurerouter.transformer() >> (
             self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
-        self.lin_comb_retriever = (self.bm25_retriever + self.biencoder_retriever)
+        self.promptrouter_retriever = self.promptrouter.transformer() >> (
+            self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
+        # Structurally identical to the routers above: same branches, only
+        # the quality of the `route` assignment differs.
+        self.oracle_retriever = self.oracle.transformer() >> (
+            self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
+        # Reciprocal Rank Fusion instead of a raw score sum: BM25 scores are
+        # unbounded while the bi-encoder's are bounded similarities, so
+        # `bm25 + biencoder` was dominated by BM25 and effectively measured
+        # BM25 alone. RRF only uses ranks, so the score scales are irrelevant.
+        self.rrf_retriever = pta.fusion.RRFusion(
+            self.bm25.retriever(FUSION_POOL_SIZE),
+            self.biencoder.retriever(FUSION_POOL_SIZE),
+            k=RRF_K,
+            num_results=NUM_RESULTS)
 
     def _router_features(self, queries_df):
         """Feature matrix for the XGBoost router: everything except the
@@ -66,10 +102,12 @@ class evaluator:
 
         results = pt.Experiment(
             [self.random_retriever, self.neuralrouter_retriever, self.featurerouter_retriever,
-             self.bm25_retriever, self.biencoder_retriever, self.lin_comb_retriever],
+             self.promptrouter_retriever, self.oracle_retriever, self.bm25_retriever,
+             self.biencoder_retriever, self.rrf_retriever],
             queries_df, qrels_df,
             eval_metrics=["ndcg_cut_10", "recip_rank_cut_10", "map_cut_100"],
-            names=["random", "neural_router", "feature_router", "bm25", "biencoder", "lin_comb"],
+            names=["random", "neural_router", "feature_router", "prompt_router", "oracle",
+                   "bm25", "biencoder", "rrf"],
             perquery=True,
             save_dir=save_dir,
             save_mode="reuse", 
@@ -93,24 +131,26 @@ class evaluator:
         else:
             return wilcoxon(pivot[metric][retriever1], pivot[metric][retriever2])
 
-    def classification_metrics(self, test_queries_df, router):
-        # label_generator.py writes labels as strings; both routers below
-        # produce 0/1, so encode the ground truth to match.
-        y_true = encode_labels(test_queries_df["label"])
+    def _predict_routes(self, queries_df, router):
+        """Router predictions as 0/1 ints, whichever router is asked for."""
         if router == "neural":
-            y_pred = self.neuralrouter.classifier().predict(test_queries_df["query"].tolist(), truncation=True)
-            y_pred = [1 if p["label"] == "semantic" else 0 for p in y_pred]
-        else:
-            y_pred = self.featurerouter.classifier().predict(self._router_features(test_queries_df))
+            preds = self.neuralrouter.classifier().predict(queries_df["query"].tolist(), truncation=True)
+            return [LABEL2ID[p["label"]] for p in preds]
+        if router == "prompt":
+            # route_batch() always returns one of "semantic"/"bm25", so this
+            # lookup can't KeyError.
+            return [LABEL2ID[l] for l in self.promptrouter.route_batch(queries_df["query"].tolist())]
+        return self.featurerouter.classifier().predict(self._router_features(queries_df))
+
+    def classification_metrics(self, test_queries_df, router):
+        # label_generator.py writes labels as strings; the routers produce
+        # 0/1, so encode the ground truth to match.
+        y_true = encode_labels(test_queries_df["label"])
+        y_pred = self._predict_routes(test_queries_df, router)
         return f1_score(y_true, y_pred), accuracy_score(y_true, y_pred)
 
     def time(self, queries_df, router):
-        if router == "neural":
-            start_time = time.time()
-            self.neuralrouter.classifier().predict(queries_df["query"].tolist(), truncation=True)
-            end_time = time.time()
-        else:
-            start_time = time.time()
-            self.featurerouter.classifier().predict(self._router_features(queries_df))
-            end_time = time.time()
+        start_time = time.time()
+        self._predict_routes(queries_df, router)
+        end_time = time.time()
         return (end_time - start_time)/len(queries_df)
