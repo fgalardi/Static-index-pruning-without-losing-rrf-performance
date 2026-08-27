@@ -14,10 +14,11 @@ def clean_terrier_query(q):
     return q
 
 class BM25Retriever:
-    def __init__(self):
-        #capire come fare con i percorsi relativi
+    def __init__(self, index_path=None):
+        """:param index_path: Terrier index directory. Defaults to the
+        MS MARCO index; pass a per-collection path for the BEIR runs."""
         base_dir = Path(__file__).resolve().parent.parent
-        self.index_path = base_dir / "index_3docs"
+        self.index_path = Path(index_path) if index_path else base_dir / "index_3docs"
           
         
     def build_index(self, dataset_df):

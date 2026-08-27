@@ -9,13 +9,13 @@ from data.dataset_loader import load_msmarco_corpus
 
 class BiEncoderRetriever:
         
-    def __init__(self):
-        #dataset_loader = DatasetLoader()
-        #dataset_df = dataset_loader.create_dataframe()
-    
-        self.index = pyterrier_dr.FlexIndex('my_index.flex')
+    def __init__(self, index_path="my_index.flex", model_path="./e5-base-v2"):
+        """:param index_path: FlexIndex directory. Defaults to the MS MARCO
+        index; pass a per-collection path for the BEIR runs."""
+        self.index_path = str(index_path)
+        self.index = pyterrier_dr.FlexIndex(self.index_path)
         #provare ad usare intfloat/e5-base-v2
-        self.model = pyterrier_dr.SBertBiEncoder("./e5-base-v2")
+        self.model = pyterrier_dr.E5(model_path)
         #self.model = pyterrier_dr.SBertBiEncoder('sentence-transformers/all-MiniLM-L6-v2')
 
 # indexing: resta uguale

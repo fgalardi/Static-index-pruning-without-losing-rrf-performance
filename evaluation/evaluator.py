@@ -7,6 +7,7 @@ from routing.feature_router import FeatureRouter
 from routing.neural_routing import NeuralRouter
 from routing.prompt_based_router import PromptBasedRouter
 from routing.oracle_router import OracleRouter
+from routing.confidence_router import ConfidenceRouter
 from retrieval.biencoder_retriever import BiEncoderRetriever
 from retrieval.bm25_retriever import BM25Retriever
 from data.feature_groups import LABEL2ID, NON_FEATURE_COLUMNS, encode_labels
@@ -33,9 +34,14 @@ RRF_K = 60
 
 
 class evaluator:
-    def __init__(self, router):
-        self.biencoder = BiEncoderRetriever()
-        self.bm25 = BM25Retriever()
+    def __init__(self, router=None, bm25=None, biencoder=None):
+        """:param bm25/biencoder: retrievers for the collection under
+        evaluation. Default to the MS MARCO indexes; the zero-shot BEIR
+        driver passes per-collection ones. The routers are deliberately NOT
+        parameterised -- they load the models trained on MS MARCO and are
+        applied unchanged, which is what makes those runs zero-shot."""
+        self.biencoder = biencoder or BiEncoderRetriever()
+        self.bm25 = bm25 or BM25Retriever()
 
         self.neuralrouter = NeuralRouter()
 
@@ -48,6 +54,10 @@ class evaluator:
         # Not a real router: reads the ground-truth label to give the
         # upper bound of routing. See OracleRouter's docstring.
         self.oracle = OracleRouter()
+
+        # Post-retrieval, training-free: probes both retrievers and compares
+        # their Clarity. Effectiveness-oriented, not an efficiency win.
+        self.confidencerouter = ConfidenceRouter(bm25=self.bm25, biencoder=self.biencoder)
 
         self.bm25_retriever = self.bm25.retriever(NUM_RESULTS)
         self.biencoder_retriever = self.biencoder.retriever(NUM_RESULTS)
@@ -62,6 +72,8 @@ class evaluator:
         self.featurerouter_retriever = self.featurerouter.transformer() >> (
             self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
         self.promptrouter_retriever = self.promptrouter.transformer() >> (
+            self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
+        self.confidencerouter_retriever = self.confidencerouter.transformer() >> (
             self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
         # Structurally identical to the routers above: same branches, only
         # the quality of the `route` assignment differs.
@@ -102,12 +114,13 @@ class evaluator:
 
         results = pt.Experiment(
             [self.random_retriever, self.neuralrouter_retriever, self.featurerouter_retriever,
-             self.promptrouter_retriever, self.oracle_retriever, self.bm25_retriever,
-             self.biencoder_retriever, self.rrf_retriever],
+             self.promptrouter_retriever, self.confidencerouter_retriever,
+             self.oracle_retriever, self.bm25_retriever, self.biencoder_retriever,
+             self.rrf_retriever],
             queries_df, qrels_df,
             eval_metrics=["ndcg_cut_10", "recip_rank_cut_10", "map_cut_100"],
-            names=["random", "neural_router", "feature_router", "prompt_router", "oracle",
-                   "bm25", "biencoder", "rrf"],
+            names=["random", "neural_router", "feature_router", "prompt_router",
+                   "confidence_router", "oracle", "bm25", "biencoder", "rrf"],
             perquery=True,
             save_dir=save_dir,
             save_mode="reuse", 
@@ -140,6 +153,8 @@ class evaluator:
             # route_batch() always returns one of "semantic"/"bm25", so this
             # lookup can't KeyError.
             return [LABEL2ID[l] for l in self.promptrouter.route_batch(queries_df["query"].tolist())]
+        if router == "confidence":
+            return [LABEL2ID[l] for l in self.confidencerouter.route_batch(queries_df)]
         return self.featurerouter.classifier().predict(self._router_features(queries_df))
 
     def classification_metrics(self, test_queries_df, router):

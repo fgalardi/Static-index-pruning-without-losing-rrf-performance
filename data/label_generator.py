@@ -8,9 +8,11 @@ from data.dataset_loader import load_msmarco_queries, load_msmarco_qrels
 from pathlib import Path
 
 
-def generate_labels(queries_df,qrels_df, epsilon):
-    semantic_retriever = BiEncoderRetriever().retriever(10)
-    bm25_retriever = BM25Retriever().retriever(10)
+def generate_labels(queries_df, qrels_df, epsilon, bm25=None, biencoder=None):
+    """:param bm25/biencoder: retriever objects for the collection being
+    labelled. Default to the MS MARCO indexes."""
+    semantic_retriever = (biencoder or BiEncoderRetriever()).retriever(10)
+    bm25_retriever = (bm25 or BM25Retriever()).retriever(10)
     results_df = pt.Experiment([semantic_retriever, bm25_retriever], queries_df, qrels_df, eval_metrics=["ndcg_cut_10"], names=["semantic", "bm25"], perquery=True)
     aggregate = results_df.pivot(index="qid", columns="name", values="value").reset_index()
     aggregate["label"] = (aggregate["semantic"] > (aggregate["bm25"]) + epsilon).map({

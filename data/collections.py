@@ -1,0 +1,78 @@
+"""
+Registry of the BEIR collections used for the zero-shot generalization
+experiment, plus the conversion from BEIR's dicts to the dataframes
+PyTerrier expects.
+
+Collection choice: the six smallest BEIR datasets that still span clearly
+different domains (scientific, biomedical, financial, argumentative). The
+cost driver in this experiment is dense indexing, and the Wikipedia-based
+collections (nq, hotpotqa, fever, climate-fever, dbpedia-entity) are in the
+millions of passages -- each would cost more to encode than all six of
+these combined.
+
+Two datasets from the BEIR list are deliberately absent:
+  * msmarco -- it's the training collection, so it cannot be part of a
+    zero-shot claim. Report it separately as the in-domain reference.
+  * cqadupstack -- it's 12 sub-forums that BEIR convention averages over,
+    a disproportionate amount of plumbing for one row in the results table.
+"""
+from pathlib import Path
+
+import pandas as pd
+from beir.datasets.data_loader import GenericDataLoader
+
+BASE = Path(__file__).resolve().parent.parent
+BEIR_ROOT = BASE / "data" / "beir_datasets"
+INDEX_ROOT = BASE / "indexes"
+RESULTS_ROOT = BASE / "results"
+
+ZERO_SHOT_COLLECTIONS = ["scifact", "nfcorpus", "fiqa", "arguana", "scidocs", "trec-covid"]
+
+
+class Collection:
+    """All per-collection paths in one place."""
+
+    def __init__(self, name):
+        self.name = name
+        self.beir_dir = BEIR_ROOT / name
+        self.bm25_index = INDEX_ROOT / name / "terrier"
+        self.flex_index = INDEX_ROOT / name / "dense.flex"
+        results_dir = RESULTS_ROOT / name
+        self.results_dir = results_dir
+        self.runs_dir = results_dir / "runs"
+        self.labels_path = results_dir / "labeled_queries.parquet"
+        self.features_path = results_dir / "features.parquet"
+        self.metrics_path = results_dir / "per_query_metrics.csv"
+
+    def ensure_dirs(self):
+        self.results_dir.mkdir(parents=True, exist_ok=True)
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        self.bm25_index.parent.mkdir(parents=True, exist_ok=True)
+
+    def __repr__(self):
+        return f"Collection({self.name!r})"
+
+
+def load_beir_as_frames(name, split="test"):
+    """
+    BEIR's three dicts -> the three dataframes the rest of the project uses.
+
+    Title and body are concatenated into a single `text` field, which is the
+    standard BEIR convention for lexical indexing.
+
+    :return: (corpus_df[docno,text], topics_df[qid,query], qrels_df[qid,docno,label])
+    """
+    corpus, queries, qrels = GenericDataLoader(str(BEIR_ROOT / name)).load(split=split)
+
+    corpus_df = pd.DataFrame([
+        {"docno": str(docno), "text": f"{doc.get('title', '')} {doc.get('text', '')}".strip()}
+        for docno, doc in corpus.items()])
+
+    topics_df = pd.DataFrame([
+        {"qid": str(qid), "query": text} for qid, text in queries.items()])
+
+    qrels_df = pd.DataFrame([
+        {"qid": str(qid), "docno": str(docno), "label": int(rel)}
+        for qid, docs in qrels.items() for docno, rel in docs.items()])
+
+    return corpus_df, topics_df, qrels_df

@@ -232,6 +232,69 @@ def _avg_prf_idf(qpp_index, p_w_rm):
     return float(np.mean(idfs)) if idfs else None
 
 
+def compute_uniform_clarity(qid, query_text, pt_results_df, terrier_index_dir, fb_terms=None):
+    """
+    Clarity computed from a UNIFORM-weight relevance model over the top-k
+    retrieved documents.
+
+    Why this exists next to compute_post_retrieval_qpp_features(): qpptk's
+    rm_construction() weights each pseudo-relevant document by
+    exp(doc_score), because it assumes the scores are query-likelihood
+    log-probabilities. That makes the resulting RM -- and therefore clarity
+    -- depend on the *scale* of the scores it was fed. BM25 scores (gaps of
+    order 1) produce a skewed RM, while dense cosine scores (gaps of a few
+    hundredths) produce an almost perfectly flat one, for reasons that have
+    nothing to do with query difficulty. Comparing the two would be
+    meaningless.
+
+    Passing a constant score for every document makes exp() return the same
+    value for all of them, so after normalisation each document weighs 1/k:
+    a uniform-weight RM1, reusing qpptk's reference implementation
+    unchanged. Clarity then depends only on WHICH documents were retrieved,
+    which is comparable across retrievers.
+
+    NOTE: compute_post_retrieval_qpp_features() above is deliberately left
+    untouched -- the `clarity` feature consumed by the feature extractor
+    keeps its original score-weighted definition.
+
+    :return: float, or None if clarity can't be computed for this query.
+    """
+    try:
+        pt_results_df = pt_results_df.sort_values("rank")
+        if len(pt_results_df) < 2:
+            logger.warning(f"qid={qid}: fewer than 2 retrieved docs, skipping uniform clarity")
+            return None
+
+        qpp_index = get_qpp_index(terrier_index_dir)
+        tokenizer = get_query_tokenizer(terrier_index_dir)
+        term_weights = tokenizer.tokenize_query(query_text)
+        if not any(qpp_index.get_term_record(t) for t in term_weights):
+            logger.warning(f"qid={qid}: all query terms are out-of-vocabulary, skipping uniform clarity")
+            return None
+
+        query_obj = _SingleQueryContainer(term_weights)
+        results_df = pt_results_df.rename(columns={"docno": "docNo", "score": "docScore"})[["docNo", "docScore"]]
+        results_df.insert(0, "qid", qid)
+        results_df = results_df.set_index("qid")
+
+        post = LocalManagerPredictorPost(index_obj=qpp_index, query_obj=query_obj, qid=qid, results_df=results_df)
+
+        ret = LocalManagerRetrieval(index_obj=qpp_index, query_obj=query_obj, qid=qid)
+        # Constant score -> uniform document weights in the RM (see above).
+        results_vec = np.array(list(zip(pt_results_df["docno"].tolist(),
+                                        [0.0] * len(pt_results_df))), dtype=object)
+        p_w_rm = ret.generate_rm(results_vec)
+        n_terms = min(fb_terms or Config.CLARITY_FB_TERMS, len(p_w_rm))
+        if n_terms <= 0:
+            return None
+        # calc_clarity only reads the RM and the index statistics, not the
+        # retrieval scores, so it is safe to reuse here.
+        return float(post.calc_clarity(p_w_rm[:n_terms]))
+    except Exception:
+        logger.exception(f"qid={qid}: failed to compute uniform clarity, returning None")
+        return None
+
+
 def compute_post_retrieval_qpp_features(qid, query_text, pt_results_df, terrier_index_dir,
                                         nqc_list_size=None, clarity_list_size=None, clarity_fb_terms=None):
     """

@@ -28,20 +28,33 @@ embedding_model = SentenceTransformer("./all-MiniLM-L6-v2")
 #language model
 tokenizer_lm = AutoTokenizer.from_pretrained("./gpt2")
 lm = AutoModelForCausalLM.from_pretrained("./gpt2")
-bm25_retriever = BM25Retriever()
-index = bm25_retriever.index()
-retriever = bm25_retriever.retriever(10)
+class BM25Context:
+    """
+    Everything in feature extraction that depends on the *collection*.
+
+    The NLP models above (spacy, T5, SBERT, GPT-2) are collection-independent
+    and stay module-level, so they're loaded once and reused across all
+    collections. Only the BM25 index and retriever change per collection,
+    which is what makes the zero-shot BEIR runs possible without reloading
+    several GB of models per dataset.
+    """
+
+    def __init__(self, index_path=None, num_results=10):
+        self.bm25 = BM25Retriever(index_path)
+        self.index_path = self.bm25.index_path
+        self.index = self.bm25.index()
+        self.retriever = self.bm25.retriever(num_results)
 
 
-def post_retrieval_features(qid, query):
-    results = retriever.search(query)
+def post_retrieval_features(qid, query, ctx):
+    results = ctx.retriever.search(query)
     scores = results["score"].astype(float).values
 
     # Clarity, NQC and PRF-IDF computed via qpptk's reference implementation
     # (see retrieval/qpptk_index_adapter.py), operating on the same BM25
     # index/results without modifying the original index. All three treat
     # the retrieved docs as pseudo-relevant (standard PRF assumption).
-    qpp_scores = compute_post_retrieval_qpp_features(qid, query, results, bm25_retriever.index_path)
+    qpp_scores = compute_post_retrieval_qpp_features(qid, query, results, ctx.index_path)
 
     return {
         "score_gap": scores[0] - scores[1] if len(scores) > 1 else 0,
@@ -52,17 +65,16 @@ def post_retrieval_features(qid, query):
     }
 
 
-def get_idf_term(term):
-    
-    df = index.getLexicon()[term].getDocumentFrequency()
-    N = index.getCollectionStatistics().getNumberOfDocuments()
+def get_idf_term(term, ctx):
+    df = ctx.index.getLexicon()[term].getDocumentFrequency()
+    N = ctx.index.getCollectionStatistics().getNumberOfDocuments()
     return math.log((N + 1) / (df + 1))
 
-def idf_features(doc):
+def idf_features(doc, ctx):
     terms = [t.text.lower() for t in doc if t.is_alpha and not t.is_stop]
 
 
-    idfs = numpy.array([get_idf_term(t) for t in terms])
+    idfs = numpy.array([get_idf_term(t, ctx) for t in terms])
 
     return {
         "avg_idf": float(idfs.mean()),
@@ -181,7 +193,10 @@ def pos_tag_features(doc):
     }
 
 
-def features(queries_df):
+def features(queries_df, ctx=None):
+    """:param ctx: BM25Context for the collection these queries belong to.
+    Defaults to the MS MARCO index."""
+    ctx = ctx or BM25Context()
     rows = []
 
     for _, row in queries_df.iterrows():
@@ -212,8 +227,8 @@ def features(queries_df):
 
         feat.update(pos_tag_features(doc))
         feat.update(entity_features(doc))
-        feat.update(idf_features(doc))
-        feat.update(post_retrieval_features(qid, query))
+        feat.update(idf_features(doc, ctx))
+        feat.update(post_retrieval_features(qid, query, ctx))
 
         rows.append(feat)
 
