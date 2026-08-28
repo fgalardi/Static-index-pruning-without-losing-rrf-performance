@@ -147,8 +147,7 @@ class evaluator:
     def _predict_routes(self, queries_df, router):
         """Router predictions as 0/1 ints, whichever router is asked for."""
         if router == "neural":
-            preds = self.neuralrouter.classifier().predict(queries_df["query"].tolist(), truncation=True)
-            return [LABEL2ID[p["label"]] for p in preds]
+            return [LABEL2ID[l] for l in self.neuralrouter.route_batch(queries_df["query"].tolist())]
         if router == "prompt":
             # route_batch() always returns one of "semantic"/"bm25", so this
             # lookup can't KeyError.

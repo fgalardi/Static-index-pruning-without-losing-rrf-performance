@@ -1,126 +1,136 @@
-import pyterrier as pt
+import os
+import sys
+
+import joblib
 import numpy as np
-import evaluate
 import pandas as pd
-from datasets import Dataset
-from transformers import AutoTokenizer, AutoModelForSequenceClassification, TrainingArguments, Trainer, pipeline, DataCollatorWithPadding
+import pyterrier as pt
+from sentence_transformers import SentenceTransformer
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import classification_report, confusion_matrix
+from sklearn.neural_network import MLPClassifier
 
-id2label = {0: "bm25", 1: "semantic"}
-label2id = {"bm25": 0, "semantic": 1}
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from data.feature_groups import ID2LABEL, encode_labels
 
-accuracy = evaluate.load("accuracy")
-f1 = evaluate.load("f1")
-
-def compute_metrics(eval_pred):
-    logits, labels = eval_pred
-    preds = np.argmax(logits, axis=-1)
-
-    return {
-                "accuracy": accuracy.compute(predictions=preds, references=labels)["accuracy"],
-                "f1": f1.compute(predictions=preds, references=labels, average="weighted")["f1"],
-            }
+# encoder -> (path, query prefix, whether to L2-normalise)
+#
+# MiniLM is a sentence-transformers checkpoint: contrastive sentence-level
+# training with MEAN pooling, so its frozen embeddings are genuinely good
+# sentence representations.
+#
+# DistilBERT is NOT a sentence-transformers checkpoint. SentenceTransformer
+# still loads it, wrapping it with a default MEAN pooling layer (it prints a
+# warning saying so). That is a fairer frozen baseline than the [CLS]+pooler
+# path AutoModelForSequenceClassification would take, but DistilBERT was
+# pretrained with masked language modelling only -- no sentence-level
+# objective -- so expect MiniLM to beat it here despite being 3x smaller.
+# That contrast is itself worth reporting: what matters for a frozen probe
+# is how the encoder was trained, not how big it is.
+EMBEDDERS = {
+    "minilm": ("./all-MiniLM-L6-v2", "", False),
+    "distilbert": ("./distilbert-router-base", "", False),
+}
 
 
 class NeuralRouter:
-    def __init__(self):
-        self.tokenizer = AutoTokenizer.from_pretrained("./distilbert-router-base")
-        self.model = AutoModelForSequenceClassification.from_pretrained("./distilbert-router-base")
-        self.data_collator = DataCollatorWithPadding(
-            tokenizer=self.tokenizer
-        )
+    """
+    Frozen sentence embedder + trainable classification head.
 
+    The embedder's weights are never updated: SentenceTransformer.encode()
+    only runs inference, and the sole trained component is the scikit-learn
+    head fitted on the resulting vectors. Because the embedder is fixed, a
+    query's embedding never changes during training, so embeddings are
+    computed once (and optionally cached to disk); fitting the head then
+    takes seconds.
 
-    def train(self,train_dataset,eval_dataset):
-        for param in self.model.distilbert.parameters():
-            param.requires_grad = True
+    head="logreg" is a linear probe: it answers "is the routing signal
+    linearly available in this embedding?". head="mlp" adds one hidden
+    layer for the non-linear case. Both are cheap enough to just run both.
+    Note that the choice of head barely affects inference latency -- that is
+    dominated by the embedder's forward pass.
+    """
 
-        #for param in self.model.distilbert.transformer.layer[-1].parameters():
-            #param.requires_grad = True
+    def __init__(self, encoder="minilm", head="logreg", model_dir=None, batch_size=256):
+        self.encoder = encoder
+        self.model_path, self.prefix, self.normalize = EMBEDDERS[encoder]
+        self.head_kind = head
+        self.batch_size = batch_size
+        # One artifact per (encoder, head) so the variants don't overwrite
+        # each other.
+        self.model_dir = model_dir or f"./routing_head_{encoder}_{head}.joblib"
+        self._embedder = None
+        self.head = None
 
+    @property
+    def embedder(self):
+        """Loaded lazily so constructing the router stays cheap."""
+        if self._embedder is None:
+            self._embedder = SentenceTransformer(self.model_path)
+        return self._embedder
 
-        training_args = TrainingArguments(
-            output_dir="query_routing/routing_model",
-            learning_rate=1e-5,   # spesso più alto se alleni solo la head
-            #lr_scheduler_type="cosine",
-            #warmup_ratio=0.05,
-            per_device_train_batch_size=64,
-            per_device_eval_batch_size=128,
-            num_train_epochs=2,
-            weight_decay=0.01,
-            eval_strategy="epoch",
-            save_strategy="epoch",
-            logging_steps=200,
-            fp16=True,
-            metric_for_best_model="accuracy",
-            load_best_model_at_end=True,
-            push_to_hub=False,    
-        )
+    def embed(self, queries, cache_path=None):
+        if cache_path and os.path.exists(cache_path):
+            return np.load(cache_path)
+        texts = [self.prefix + str(q) for q in queries]
+        emb = self.embedder.encode(texts,
+                                   batch_size=self.batch_size,
+                                   normalize_embeddings=self.normalize,
+                                   show_progress_bar=True)
+        if cache_path:
+            np.save(cache_path, emb)
+        return emb
 
-        trainer = Trainer(
-            model=self.model,
-            args=training_args,
-            train_dataset=train_dataset,
-            eval_dataset=eval_dataset,
-            processing_class=self.tokenizer,
-            data_collator=self.data_collator,
-            compute_metrics=compute_metrics,
-        )
+    def _new_head(self):
+        if self.head_kind == "logreg":
+            # class_weight left at None to match the other routers, which
+            # currently run unweighted.
+            return LogisticRegression(max_iter=1000)
+        return MLPClassifier(hidden_layer_sizes=(256,), max_iter=100, random_state=42)
 
-        trainer.train()
-        trainer.save_model("./routing_model_neural")
-        return trainer
-    
+    def train(self, train_df, eval_df=None, cache_path=None):
+        X = self.embed(train_df["query"], cache_path)
+        y = encode_labels(train_df["label"])
+
+        self.head = self._new_head().fit(X, y)
+        joblib.dump(self.head, self.model_dir)
+        print(f"head saved to {self.model_dir}")
+
+        if eval_df is not None:
+            y_pred = self.classifier().predict(self.embed(eval_df["query"]))
+            y_true = encode_labels(eval_df["label"])
+            print(confusion_matrix(y_true, y_pred))
+            # macro avg is the honest number on an imbalanced set: accuracy
+            # stays high even if one class is never predicted.
+            print(classification_report(y_true, y_pred, target_names=["bm25", "semantic"]))
+        return self.head
+
     def classifier(self):
-        return pipeline("text-classification", model="./routing_model_neural", tokenizer=self.tokenizer)
+        if self.head is None:
+            self.head = joblib.load(self.model_dir)
+        return self.head
+
+    def predict_proba(self, queries):
+        """P(semantic). Useful for the ensemble / confidence-gated variants."""
+        return self.classifier().predict_proba(self.embed(queries))[:, 1]
+
+    def route_batch(self, queries):
+        return [ID2LABEL[int(p)] for p in self.classifier().predict(self.embed(queries))]
 
     def transformer(self):
-        clf = self.classifier()
         return pt.apply.generic(
-            lambda df: df.assign(
-                route=[p["label"] for p in clf(df["query"].tolist(), truncation=True)]
-            )
+            lambda df: df.assign(route=self.route_batch(df["query"].tolist()))
         )
+
 
 def main():
-    router = NeuralRouter()
-    
-    train_dataset = Dataset.from_parquet("./labeled_queries.parquet").remove_columns(["qid"]).rename_column("label", "labels").map(lambda x: {"labels": label2id[x["labels"]]}).map(
-        lambda batch: router.tokenizer(
-            batch["query"],
-            truncation=True
-        ),
-        batched=True
-    )
-    
+    train_df = pd.read_parquet("./labeled_queries.parquet")
+    eval_df = pd.read_parquet("./labeled_queries_dev.parquet")
 
-
-
-    eval_dataset = Dataset.from_parquet("./labeled_queries_dev.parquet").remove_columns(["qid"]).rename_column("label", "labels").map(
-        lambda x: {"labels": label2id[x["labels"]]}
-    ).map(
-        lambda batch: router.tokenizer(
-            batch["query"],
-            truncation=True
-        ),
-        batched=True
-    )
-    trainer = router.train(train_dataset, eval_dataset)
-    
-    pred = trainer.predict(eval_dataset)
-
-    y_pred = np.argmax(pred.predictions, axis=-1)
-    y_true = pred.label_ids
-
-    print(confusion_matrix(y_true, y_pred))
-
-    print(
-    classification_report(
-        y_true,
-        y_pred,
-        target_names=["bm25", "semantic"]
-        )
-    )
+    router = NeuralRouter(encoder="minilm", head="logreg")
+    # Encoding is the only real cost; cache it so trying the other head
+    # (or the other encoder) is instant afterwards.
+    router.train(train_df, eval_df, cache_path=f"./query_emb_{router.encoder}_train.npy")
 
 
 if __name__ == "__main__":
