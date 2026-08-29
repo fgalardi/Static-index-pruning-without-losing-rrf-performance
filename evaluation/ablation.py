@@ -25,23 +25,25 @@ import sys
 
 import matplotlib.pyplot as plt
 import pandas as pd
-import xgboost as xgb
 from sklearn.metrics import accuracy_score, f1_score
 from sklearn.model_selection import train_test_split
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.feature_groups import FEATURE_GROUPS, encode_labels, feature_columns
+from routing.feature_router import _build_model
 
 METRIC_FUNCTIONS = {"f1": f1_score, "accuracy": accuracy_score}
 
 
 class AblationStudy:
-    def __init__(self, features_df: pd.DataFrame, test_size=0.2, random_state=42, metric="f1"):
+    def __init__(self, features_df: pd.DataFrame, test_size=0.2, random_state=42, metric="f1",
+                 model_type="xgboost"):
         if metric not in METRIC_FUNCTIONS:
             raise ValueError(f"Unknown metric '{metric}', choose one of {list(METRIC_FUNCTIONS)}")
         self.metric_name = metric
         self.metric_fn = METRIC_FUNCTIONS[metric]
         self.random_state = random_state
+        self.model_type = model_type
 
         feature_cols = feature_columns(features_df)
         configured_features = {f for group in FEATURE_GROUPS.values() for f in group}
@@ -64,9 +66,10 @@ class AblationStudy:
             X, y, test_size=test_size, random_state=random_state, stratify=y)
 
     def _fit_and_score(self, X_train, X_test):
-        # Mirrors routing/feature_router.py's main() so ablation numbers
-        # reflect the router as actually trained.
-        model = xgb.XGBClassifier(random_state=self.random_state)
+        # Built through feature_router's own factory so the ablation always
+        # reflects the router as actually trained, whichever model type is
+        # selected.
+        model = _build_model(self.model_type, random_state=self.random_state)
         model.fit(X_train, self.y_train)
         y_pred = model.predict(X_test)
         return self.metric_fn(self.y_test, y_pred)

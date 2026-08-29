@@ -1,43 +1,81 @@
 import os
 import sys
 
+import joblib
 import pandas as pd
 import pyterrier as pt
-import xgboost as xgb
 from sklearn.metrics import classification_report, confusion_matrix
 from sklearn.model_selection import train_test_split
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.feature_groups import ID2LABEL, NON_FEATURE_COLUMNS, encode_labels, feature_columns
 
-# Relative to the project root (same convention as feature_extractor.py's
-# "./features.parquet" and neural_routing.py's "./routing_model_neural"),
-# i.e. run these scripts from ~/query_routing.
-MODEL_PATH = "./feature_router_model.json"
+MODEL_TYPES = ("xgboost", "lightgbm", "logreg")
+
+
+def _build_model(model_type, **params):
+    """Imports are local so the module doesn't require every library to be
+    installed -- lightgbm in particular is an optional extra
+    (`pip install lightgbm`)."""
+    if model_type == "xgboost":
+        import xgboost as xgb
+        return xgb.XGBClassifier(**params)
+
+    if model_type == "lightgbm":
+        import lightgbm as lgb
+        return lgb.LGBMClassifier(**params)
+
+    if model_type == "logreg":
+        # Unlike the tree models, a linear model needs the features on a
+        # common scale (perplexity is in the hundreds, POS ratios are in
+        # [0,1], idf around 10), and it cannot consume the NaNs that
+        # clarity / nqc / prf_idf produce when they can't be computed for a
+        # query. XGBoost and LightGBM handle those NaNs natively.
+        from sklearn.impute import SimpleImputer
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
+        return make_pipeline(SimpleImputer(strategy="median"),
+                             StandardScaler(),
+                             LogisticRegression(max_iter=1000, **params))
+
+    raise ValueError(f"Unknown model_type {model_type!r}, choose one of {MODEL_TYPES}")
 
 
 class FeatureRouter:
-    def __init__(self, model_path=MODEL_PATH, **xgb_params):
-        self.model_path = model_path
-        self.model = xgb.XGBClassifier(**xgb_params)
+    def __init__(self, model_type="xgboost", model_path=None, **model_params):
+        self.model_type = model_type
+        # joblib rather than XGBoost's save_model/load_model: those are
+        # XGBoost-specific, LGBMClassifier has no equivalent, and the logreg
+        # variant is a Pipeline whose fitted imputer/scaler statistics have
+        # no native serialization at all. joblib round-trips all three.
+        # One file per model type so the variants don't overwrite each other.
+        self.model_path = model_path or f"./feature_router_{model_type}.joblib"
+        self.model = _build_model(model_type, **model_params)
 
     def train(self, train_dataset, labels):
         self.model.fit(train_dataset, labels)
-        self.model.save_model(self.model_path)
+        joblib.dump(self.model, self.model_path)
         return self.model
 
     def classifier(self):
         """Loads the model trained by main() from disk. Use this from any
         other file (evaluator.py etc.) -- no retraining needed."""
-        self.model.load_model(self.model_path)
+        self.model = joblib.load(self.model_path)
         return self.model
+
+    def _features(self, df):
+        return df.drop(columns=[c for c in NON_FEATURE_COLUMNS if c in df.columns])
+
+    def predict_proba(self, df):
+        """P(semantic). Useful for the ensemble / confidence-gated variants."""
+        return self.classifier().predict_proba(self._features(df))[:, 1]
 
     def transformer(self):
         clf = self.classifier()
         return pt.apply.generic(
             lambda df: df.assign(
-                route=[ID2LABEL[int(p)] for p in
-                       clf.predict(df.drop(columns=[c for c in NON_FEATURE_COLUMNS if c in df.columns]))]
+                route=[ID2LABEL[int(p)] for p in clf.predict(self._features(df))]
             )
         )
 
@@ -56,15 +94,19 @@ def main():
 
     print(f"train: {(y_train == 0).sum()} bm25 / {(y_train == 1).sum()} semantic")
 
-    router = FeatureRouter(random_state=42)
-    router.train(X_train, y_train)
-    print(f"model saved to {router.model_path}")
+    # Add "logreg" here to include the linear baseline, or "lightgbm" once
+    # it is installed.
+    for model_type in ("xgboost",):
+        print(f"\n=== {model_type} ===")
+        router = FeatureRouter(model_type, random_state=42)
+        router.train(X_train, y_train)
+        print(f"model saved to {router.model_path}")
 
-    y_pred = router.model.predict(X_test)
-    print(confusion_matrix(y_test, y_pred))
-    # macro avg here is the honest number to watch on an imbalanced set --
-    # accuracy alone can look fine while one class is never predicted.
-    print(classification_report(y_test, y_pred, target_names=["bm25", "semantic"]))
+        y_pred = router.model.predict(X_test)
+        print(confusion_matrix(y_test, y_pred))
+        # macro avg here is the honest number to watch on an imbalanced set
+        # -- accuracy alone can look fine while one class is never predicted.
+        print(classification_report(y_test, y_pred, target_names=["bm25", "semantic"]))
 
 
 if __name__ == "__main__":
