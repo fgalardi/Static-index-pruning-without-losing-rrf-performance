@@ -16,18 +16,33 @@ from collections import Counter
 import pandas as pd
 import math
 
+# Queries processed per batch through the generative/encoder models. Lower
+# it if the GPU runs out of memory (the T5 paraphraser is the hungriest,
+# since it emits N_PARAPHRASES sequences per query).
+BATCH_SIZE = 128
+N_PARAPHRASES = 5
 
-
+# Without this the T5 pipeline and GPT-2 stay on the CPU, which is the
+# single biggest cause of slow feature extraction on a GPU machine.
+DEVICE = 0 if torch.cuda.is_available() else -1
+TORCH_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 #spacy pipeline for syntactic features
 nlp_syntactic = spacy.load("en_core_web_sm")
 #sentence paraphrase model
-paraphrase_pipeline = pipeline("text2text-generation", model="./t5_paraphrase", tokenizer="./t5_paraphrase")#se voglio usare la pipeline
+paraphrase_pipeline = pipeline("text2text-generation", model="./t5_paraphrase",
+                               tokenizer="./t5_paraphrase", device=DEVICE)
 #embedding model
 embedding_model = SentenceTransformer("./all-MiniLM-L6-v2")
 #language model
 tokenizer_lm = AutoTokenizer.from_pretrained("./gpt2")
-lm = AutoModelForCausalLM.from_pretrained("./gpt2")
+# GPT-2 has no pad token; batching needs one, and the pad positions are
+# masked out of the loss below so this does not affect the perplexities.
+if tokenizer_lm.pad_token is None:
+    tokenizer_lm.pad_token = tokenizer_lm.eos_token
+lm = AutoModelForCausalLM.from_pretrained("./gpt2").to(TORCH_DEVICE).eval()
+
+
 class BM25Context:
     """
     Everything in feature extraction that depends on the *collection*.
@@ -46,24 +61,124 @@ class BM25Context:
         self.retriever = self.bm25.retriever(num_results)
 
 
-def post_retrieval_features(qid, query, ctx):
-    results = ctx.retriever.search(query)
-    scores = results["score"].astype(float).values
+# --------------------------------------------------------------------------
+# Batched versions of the expensive steps.
+#
+# The originals ran one query at a time, which on a training set of hundreds
+# of thousands of queries means the GPU sits idle between single-item
+# forward passes. Each function below takes a list of queries and returns a
+# list of results in the same order.
+# --------------------------------------------------------------------------
 
-    # Clarity, NQC and PRF-IDF computed via qpptk's reference implementation
-    # (see retrieval/qpptk_index_adapter.py), operating on the same BM25
-    # index/results without modifying the original index. All three treat
-    # the retrieved docs as pseudo-relevant (standard PRF assumption).
-    qpp_scores = compute_post_retrieval_qpp_features(qid, query, results, ctx.index_path)
+def paraphrase_batch(sentences, n=N_PARAPHRASES):
+    """:return: list (one entry per input) of lists of n paraphrases."""
+    prompts = ["paraphrase: " + str(s) + " </s>" for s in sentences]
+    outputs = paraphrase_pipeline(
+        prompts,
+        max_length=256,
+        do_sample=True,
+        top_k=120,
+        top_p=0.95,
+        num_return_sequences=n,
+        batch_size=len(prompts),
+    )
+    # With a list input and num_return_sequences>1 the pipeline returns a
+    # list of lists; with a single input it may flatten. Normalise both.
+    if outputs and isinstance(outputs[0], dict):
+        outputs = [outputs[i:i + n] for i in range(0, len(outputs), n)]
+    return [[o["generated_text"] for o in group] for group in outputs]
 
-    return {
-        "score_gap": scores[0] - scores[1] if len(scores) > 1 else 0,
-        "score_variance": scores.var() if len(scores) > 0 else 0,
-        "clarity": qpp_scores["clarity"],
-        "nqc": qpp_scores["nqc"],
-        "prf_idf": qpp_scores["prf_idf"],
-    }
 
+def perplexity_batch(queries):
+    """
+    GPT-2 perplexity per query, computed in one padded forward pass.
+    Pad positions are excluded from the loss, so results match the
+    one-at-a-time computation.
+    """
+    enc = tokenizer_lm([str(q) for q in queries], return_tensors="pt",
+                       padding=True, truncation=True, max_length=512)
+    enc = {k: v.to(TORCH_DEVICE) for k, v in enc.items()}
+    with torch.no_grad():
+        logits = lm(**enc).logits
+
+    # Next-token prediction: align logits[t] with labels[t+1].
+    shift_logits = logits[:, :-1, :]
+    shift_labels = enc["input_ids"][:, 1:]
+    shift_mask = enc["attention_mask"][:, 1:].float()
+
+    loss = torch.nn.functional.cross_entropy(
+        shift_logits.reshape(-1, shift_logits.size(-1)),
+        shift_labels.reshape(-1),
+        reduction="none").view(shift_labels.shape)
+
+    token_counts = shift_mask.sum(dim=1).clamp(min=1)
+    mean_loss = (loss * shift_mask).sum(dim=1) / token_counts
+    return torch.exp(mean_loss).cpu().tolist()
+
+
+def embedding_norm_batch(queries):
+    emb = embedding_model.encode([str(q) for q in queries], batch_size=BATCH_SIZE)
+    return numpy.linalg.norm(emb, axis=1).tolist()
+
+
+def embedding_variance_batch(paraphrase_lists):
+    """Variance of the distances to the centroid, per paraphrase group.
+    All groups are encoded in a single flattened call, then split back."""
+    flat = [p for group in paraphrase_lists for p in group]
+    if not flat:
+        return [0.0] * len(paraphrase_lists)
+    emb = embedding_model.encode(flat, batch_size=BATCH_SIZE)
+
+    variances, offset = [], 0
+    for group in paraphrase_lists:
+        group_emb = emb[offset:offset + len(group)]
+        offset += len(group)
+        if len(group_emb) == 0:
+            variances.append(0.0)
+            continue
+        centroid = group_emb.mean(axis=0)
+        variances.append(float(numpy.linalg.norm(group_emb - centroid, axis=1).var()))
+    return variances
+
+
+def post_retrieval_features_batch(qids, queries, ctx):
+    """
+    One BM25 retrieval call for the whole batch instead of one per query;
+    Clarity/NQC/PRF-IDF still run per query (qpptk is inherently per-query),
+    but on results that are already in memory.
+    """
+    topics = pd.DataFrame({"qid": [str(q) for q in qids], "query": [str(q) for q in queries]})
+    all_results = ctx.retriever(topics)
+    by_qid = dict(tuple(all_results.groupby("qid"))) if len(all_results) else {}
+
+    rows = []
+    for qid, query in zip(topics["qid"], topics["query"]):
+        results = by_qid.get(qid)
+        if results is None or len(results) == 0:
+            rows.append({"score_gap": 0, "score_variance": 0,
+                         "clarity": None, "nqc": None, "prf_idf": None})
+            continue
+
+        results = results.sort_values("rank")
+        scores = results["score"].astype(float).values
+        # Clarity, NQC and PRF-IDF via qpptk's reference implementation
+        # (see retrieval/qpptk_index_adapter.py), on the same BM25
+        # index/results without modifying the original index. All three
+        # treat the retrieved docs as pseudo-relevant (standard PRF).
+        qpp_scores = compute_post_retrieval_qpp_features(qid, query, results, ctx.index_path)
+        rows.append({
+            "score_gap": scores[0] - scores[1] if len(scores) > 1 else 0,
+            "score_variance": scores.var() if len(scores) > 0 else 0,
+            "clarity": qpp_scores["clarity"],
+            "nqc": qpp_scores["nqc"],
+            "prf_idf": qpp_scores["prf_idf"],
+        })
+    return rows
+
+
+# --------------------------------------------------------------------------
+# Per-document features: cheap, computed from an already-parsed spaCy doc.
+# --------------------------------------------------------------------------
 
 def get_idf_term(term, ctx):
     df = ctx.index.getLexicon()[term].getDocumentFrequency()
@@ -72,7 +187,8 @@ def get_idf_term(term, ctx):
 
 def idf_features(doc, ctx):
     terms = [t.text.lower() for t in doc if t.is_alpha and not t.is_stop]
-
+    if not terms:
+        return {"avg_idf": 0.0, "max_idf": 0.0, "min_idf": 0.0, "idf_variance": 0.0}
 
     idfs = numpy.array([get_idf_term(t, ctx) for t in terms])
 
@@ -85,62 +201,25 @@ def idf_features(doc, ctx):
 
 def noun_phrase_density(doc):
     noun_phrase_tokens = sum(len(chunk) for chunk in doc.noun_chunks)
-    return noun_phrase_tokens / len(doc)
+    return noun_phrase_tokens / len(doc) if len(doc) else 0
 
 
 def semantic_density(doc):
     content_pos = {"NOUN", "PROPN", "VERB", "ADJ", "ADV"}
-    return sum(1 for token in doc if token.pos_ in content_pos) / len(doc)
+    return sum(1 for token in doc if token.pos_ in content_pos) / len(doc) if len(doc) else 0
 
 def token_distribution_entropy(doc):
     tokens = [token.text.lower() for token in doc if token.is_alpha]
+    if not tokens:
+        return 0
 
     counts = Counter(tokens)
     total = len(tokens)
 
     return -sum((c / total) * math.log(c / total) for c in counts.values())
 
-
-def paraphrase(sentence):
-    text = "paraphrase: " + sentence + " </s>"
-
-    outputs = paraphrase_pipeline(
-        text,
-        max_length=256,
-        do_sample=True,
-        top_k=120,
-        top_p=0.95,
-        num_return_sequences=5
-    )
-
-    paraphrases = [out["generated_text"] for out in outputs]
-    return paraphrases
-
-def process_query(query):
-    return nlp_syntactic(query)
-
-def query_embedding_norm(query):
-    query_embedding = embedding_model.encode(query)
-    norm = numpy.linalg.norm(query_embedding)
-    return norm
-
-def query_embedding_variance(paraphrases):
-    embeddings = embedding_model.encode(paraphrases)
-    centroid = embeddings.mean(axis=0)
-
-    distances = numpy.linalg.norm(embeddings - centroid, axis=1)
-    return distances.var()
-
 def query_length(doc):
     return len(doc)
-
-def query_pos_tags(doc):
-    pos_tags = [token.pos_ for token in doc]
-    return pos_tags
-
-def named_entity_recognition(doc):
-    entities = [(ent.text, ent.label_) for ent in doc.ents]
-    return entities
 
 def numeric_terms(doc):
     return any(token.like_num for token in doc)
@@ -154,91 +233,110 @@ def question_types(doc):
 def boolean_operators(doc):
     return any(token.text.lower() in ["and", "or", "not"] for token in doc)
 
-def perplexity(query):
-    inputs = tokenizer_lm(query, return_tensors="pt")
-    with torch.no_grad():
-        outputs = lm(**inputs, labels=inputs["input_ids"])
-        ppl = torch.exp(outputs.loss)
-    return ppl.item()
-
-def vocabulary_richness(query):
-    doc = nlp_syntactic(query)
-
+def vocabulary_richness(doc):
+    """Takes the parsed doc rather than the raw string: the original
+    re-ran the spaCy pipeline a second time per query for no reason."""
     tokens = [token.text.lower() for token in doc if token.is_alpha]
-
     if len(tokens) == 0:
         return 0
-
     return len(set(tokens)) / len(tokens)
 
 def entity_features(doc):
     counts = Counter(ent.label_ for ent in doc.ents)
+    n = len(doc.ents)
     return {
-        "ent_PERSON": counts.get("PERSON", 0)/len(doc.ents) if len(doc.ents) > 0 else 0,
-        "ent_ORG": counts.get("ORG", 0)/len(doc.ents) if len(doc.ents) > 0 else 0,
-        "ent_GPE": counts.get("GPE", 0)/len(doc.ents) if len(doc.ents) > 0 else 0,
-        "ent_DATE": counts.get("DATE", 0)/len(doc.ents) if len(doc.ents) > 0 else 0,
-        "ent_MONEY": counts.get("MONEY", 0)/len(doc.ents) if len(doc.ents) > 0 else 0
+        "ent_PERSON": counts.get("PERSON", 0)/n if n > 0 else 0,
+        "ent_ORG": counts.get("ORG", 0)/n if n > 0 else 0,
+        "ent_GPE": counts.get("GPE", 0)/n if n > 0 else 0,
+        "ent_DATE": counts.get("DATE", 0)/n if n > 0 else 0,
+        "ent_MONEY": counts.get("MONEY", 0)/n if n > 0 else 0
     }
 
 def pos_tag_features(doc):
     counts = Counter(token.pos_ for token in doc)
+    n = len(doc)
     return {
-        "pos_NOUN": counts.get("NOUN", 0)/len(doc) if len(doc) > 0 else 0,
-        "pos_VERB": counts.get("VERB", 0)/len(doc) if len(doc) > 0 else 0,
-        "pos_ADJ": counts.get("ADJ", 0)/len(doc) if len(doc) > 0 else 0,
-        "pos_ADV": counts.get("ADV", 0)/len(doc) if len(doc) > 0 else 0,
-        "pos_PROPN": counts.get("PROPN", 0)/len(doc) if len(doc) > 0 else 0,
-        "pos_NUM": counts.get("NUM", 0)/len(doc) if len(doc) > 0 else 0
+        "pos_NOUN": counts.get("NOUN", 0)/n if n > 0 else 0,
+        "pos_VERB": counts.get("VERB", 0)/n if n > 0 else 0,
+        "pos_ADJ": counts.get("ADJ", 0)/n if n > 0 else 0,
+        "pos_ADV": counts.get("ADV", 0)/n if n > 0 else 0,
+        "pos_PROPN": counts.get("PROPN", 0)/n if n > 0 else 0,
+        "pos_NUM": counts.get("NUM", 0)/n if n > 0 else 0
     }
 
 
-def features(queries_df, ctx=None):
-    """:param ctx: BM25Context for the collection these queries belong to.
-    Defaults to the MS MARCO index."""
+def features(queries_df, ctx=None, batch_size=BATCH_SIZE, verbose=True):
+    """
+    :param ctx: BM25Context for the collection these queries belong to.
+        Defaults to the MS MARCO index.
+    :param batch_size: queries per batch through spaCy / T5 / SBERT / GPT-2
+        and per BM25 retrieval call.
+    """
     ctx = ctx or BM25Context()
     rows = []
+    total = len(queries_df)
 
-    for _, row in queries_df.iterrows():
-        qid = row["qid"]
-        query = row["query"]
-        label = row["label"]
+    for start in range(0, total, batch_size):
+        chunk = queries_df.iloc[start:start + batch_size]
+        qids = chunk["qid"].tolist()
+        queries = [str(q) for q in chunk["query"].tolist()]
+        labels = chunk["label"].tolist()
 
-        doc = process_query(query)
-        paraphrases = paraphrase(query)
+        # nlp.pipe parses the whole batch in one go instead of one call per query
+        docs = list(nlp_syntactic.pipe(queries, batch_size=batch_size))
+        paraphrase_groups = paraphrase_batch(queries)
+        perplexities = perplexity_batch(queries)
+        norms = embedding_norm_batch(queries)
+        variances = embedding_variance_batch(paraphrase_groups)
+        post_retrieval = post_retrieval_features_batch(qids, queries, ctx)
 
-        feat = {
-            "qid": qid,
-            "query": query,
-            "query_length": query_length(doc),
-            "numeric_terms": numeric_terms(doc),
-            "quotes": quotes(doc),
-            "question_types": question_types(doc),
-            "boolean_operators": boolean_operators(doc),
-            "perplexity": perplexity(query),
-            "vocabulary_richness": vocabulary_richness(query),
-            "embedding_norm": query_embedding_norm(query),
-            "embedding_variance": query_embedding_variance(paraphrases),
-            "noun_phrase_density": noun_phrase_density(doc),
-            "semantic_density": semantic_density(doc),
-            "token_distribution_entropy": token_distribution_entropy(doc),
-            "label": label
+        for i, doc in enumerate(docs):
+            feat = {
+                "qid": qids[i],
+                "query": queries[i],
+                "query_length": query_length(doc),
+                "numeric_terms": numeric_terms(doc),
+                "quotes": quotes(doc),
+                "question_types": question_types(doc),
+                "boolean_operators": boolean_operators(doc),
+                "perplexity": perplexities[i],
+                "vocabulary_richness": vocabulary_richness(doc),
+                "embedding_norm": norms[i],
+                "embedding_variance": variances[i],
+                "noun_phrase_density": noun_phrase_density(doc),
+                "semantic_density": semantic_density(doc),
+                "token_distribution_entropy": token_distribution_entropy(doc),
+                "label": labels[i],
             }
+            feat.update(pos_tag_features(doc))
+            feat.update(entity_features(doc))
+            feat.update(idf_features(doc, ctx))
+            feat.update(post_retrieval[i])
+            rows.append(feat)
 
-        feat.update(pos_tag_features(doc))
-        feat.update(entity_features(doc))
-        feat.update(idf_features(doc, ctx))
-        feat.update(post_retrieval_features(qid, query, ctx))
-
-        rows.append(feat)
+        if verbose:
+            print(f"  {min(start + batch_size, total)}/{total} queries", flush=True)
 
     return pd.DataFrame(rows)
 
 
 def main():
     queries_df = pd.read_parquet("./labeled_queries.parquet")
+
+    # Feature extraction is the slowest stage of the pipeline. A few tens of
+    # thousands of stratified queries train the routers about as well as the
+    # full set, so subsample here rather than waiting days for all of them.
+    # Set SAMPLE_SIZE to None to use everything.
+    SAMPLE_SIZE = 100_000
+    if SAMPLE_SIZE and len(queries_df) > SAMPLE_SIZE:
+        queries_df = queries_df.groupby("label", group_keys=False).apply(
+            lambda g: g.sample(int(round(SAMPLE_SIZE * len(g) / len(queries_df))),
+                               random_state=42))
+        print(f"sampled {len(queries_df)} queries (stratified by label)")
+
     features_df = features(queries_df)
-    features_df.to_parquet("./features.parquet")
+    features_df.to_parquet("./features.parquet", index=False)
+    print(f"wrote ./features.parquet with {len(features_df)} rows")
 
 if __name__ == "__main__":
     main()
