@@ -4,7 +4,7 @@ title = "Global configurations"
     [environment.paths]
     # The root directory which will be used as the base path for all the environment paths.
     # NOTE: this must already exist on disk (adjust if your WSL username/distro differ).
-    root_dir = "/home/francesco/query_routing"
+    # root_dir unset: config.py falls back to os.getcwd()
 
 #    text_index_dir = "mini_dump/"
 #    ciff_index_file = "ciff_indexes/robust04/robust04_Lucene_indri_nostem.ciff"
