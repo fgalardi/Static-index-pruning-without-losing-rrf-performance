@@ -3,6 +3,12 @@ Registry of the BEIR collections used for the zero-shot generalization
 experiment, plus the conversion from BEIR's dicts to the dataframes
 PyTerrier expects.
 
+NOTE: this module must NOT be called `collections.py` -- that shadows the
+Python standard library module of the same name. Scripts run as
+`python data/xxx.py` put `data/` at the front of sys.path, so the stdlib
+`collections` import inside functools would resolve here instead, breaking
+the interpreter with a circular-import error.
+
 Collection choice: the six smallest BEIR datasets that still span clearly
 different domains (scientific, biomedical, financial, argumentative). The
 cost driver in this experiment is dense indexing, and the Wikipedia-based

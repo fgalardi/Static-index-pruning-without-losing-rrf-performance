@@ -26,7 +26,7 @@ import sys
 import pandas as pd
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from data.collections import ZERO_SHOT_COLLECTIONS, Collection, load_beir_as_frames
+from data.beir_collections import ZERO_SHOT_COLLECTIONS, Collection, load_beir_as_frames
 from data.feature_extractor import BM25Context, features
 from data.label_generator import generate_labels
 from evaluation.evaluator import evaluator
