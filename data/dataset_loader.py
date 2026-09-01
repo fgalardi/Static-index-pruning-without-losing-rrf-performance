@@ -42,11 +42,15 @@ def load_msmarco_queries(path):
     )
 
 
-def load_msmarco_qrels(path):
-
+def load_msmarco_qrels(path, sep="\t"):
+    """
+    :param sep: "\\t" for the MS MARCO .tsv qrels. TREC-format qrels files
+        (e.g. the TREC DL 2019 2019qrels-pass.txt) are SPACE separated, so
+        pass sep=r"\\s+" for those.
+    """
     return pd.read_csv(
         path,
-        sep="\t",
+        sep=sep,
         names=["qid", "iteration", "docno", "label"],
         dtype={
             "qid": str,

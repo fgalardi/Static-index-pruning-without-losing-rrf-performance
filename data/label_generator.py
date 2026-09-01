@@ -22,28 +22,49 @@ def generate_labels(queries_df, qrels_df, epsilon, bm25=None, biencoder=None):
     return queries_df.merge(aggregate[["qid", "label"]], on="qid", how="left")
 
 
+MSMARCO_DIR = Path("/data/collections/MSMARCO/passage")
+EPSILON = 0.05
+
+# name -> (queries file, qrels file, qrels separator, output parquet)
+#
+# Three disjoint splits with distinct roles:
+#   train  -> fits the routers
+#   dev    -> model selection (neural router's load_best_model_at_end)
+#   dl19   -> the set results are REPORTED on. TREC Deep Learning 2019 has
+#             deep, graded judgements, unlike MS MARCO train/dev whose qrels
+#             are sparse and binary (~1 judged passage per query), which
+#             makes their nDCG@10 -- and therefore the labels derived from
+#             it -- much coarser. Only 43 of its 200 topics are judged; the
+#             valid_qids filter below reduces to those automatically.
+#             Its qrels are TREC-format, i.e. SPACE separated.
+SPLITS = {
+    "train": ("queries.train.tsv", "qrels.train.tsv", "\t", "./labeled_queries.parquet"),
+    "dev": ("queries.dev.tsv", "qrels.dev.tsv", "\t", "./labeled_queries_dev.parquet"),
+    "dl19": ("msmarco-test2019-queries.tsv.gz", "2019qrels-pass.txt", r"\s+",
+             "./labeled_queries_dl19.parquet"),
+}
+
+
+def build_split(queries_file, qrels_file, qrels_sep, out_path, epsilon=EPSILON):
+    queries_df = load_msmarco_queries(MSMARCO_DIR / queries_file)
+    qrels_df = load_msmarco_qrels(MSMARCO_DIR / qrels_file, sep=qrels_sep)
+    valid_qids = set(qrels_df["qid"].unique())
+    queries_df = queries_df[queries_df["qid"].isin(valid_qids)]
+    print(f"{out_path}: {len(queries_df)} judged queries")
+
+    labeled_queries = generate_labels(queries_df, qrels_df, epsilon)
+    labeled_queries.to_parquet(out_path, index=False)
+    print(labeled_queries["label"].value_counts().to_string())
+    return labeled_queries
+
+
 def main():
-    path_queries = Path("/data/collections/MSMARCO/passage/queries.train.tsv")
-    path_qrels = Path("/data/collections/MSMARCO/passage/qrels.train.tsv")
-    queries_df = load_msmarco_queries(path_queries)
-    qrels_df = load_msmarco_qrels(path_qrels)
-    valid_qids = set(qrels_df["qid"].unique())
-    queries_df = queries_df[queries_df["qid"].isin(valid_qids)]
-    epsilon = 0.05
-    labeled_queries = generate_labels(queries_df, qrels_df, epsilon)
-    labeled_queries.to_parquet("./labeled_queries.parquet", index=False)
+    # Optionally restrict to some splits: python data/label_generator.py dl19
+    names = sys.argv[1:] or list(SPLITS)
+    for name in names:
+        print(f"\n=== {name} ===")
+        build_split(*SPLITS[name])
 
-
-
-    path_queries = Path("/data/collections/MSMARCO/passage/queries.dev.tsv")
-    path_qrels = Path("/data/collections/MSMARCO/passage/qrels.dev.tsv")
-    queries_df = load_msmarco_queries(path_queries)
-    qrels_df = load_msmarco_qrels(path_qrels)
-    valid_qids = set(qrels_df["qid"].unique())
-    queries_df = queries_df[queries_df["qid"].isin(valid_qids)]
-    epsilon = 0.05
-    labeled_queries = generate_labels(queries_df, qrels_df, epsilon)
-    labeled_queries.to_parquet("./labeled_queries_dev.parquet", index=False)
 
 if __name__ == "__main__":
     main()
