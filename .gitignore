@@ -16,3 +16,4 @@ labeled_queries.parquet
 labeled_queries_dev.parquet
 routing_model_neural
 query_routing
+*_qpptk_cache/
