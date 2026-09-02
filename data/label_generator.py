@@ -15,23 +15,37 @@ def generate_labels(queries_df, qrels_df, epsilon, bm25=None, biencoder=None):
     bm25_retriever = (bm25 or BM25Retriever()).retriever(10)
     results_df = pt.Experiment([semantic_retriever, bm25_retriever], queries_df, qrels_df, eval_metrics=["ndcg_cut_10"], names=["semantic", "bm25"], perquery=True)
     aggregate = results_df.pivot(index="qid", columns="name", values="value").reset_index()
-    # Strategy A (gap-based labelling), as specified: BM25 has to *beat* the
-    # bi-encoder by more than epsilon to win the label; SEMANTIC is the
-    # default. Note which side the margin sits on -- it decides where ties
-    # (including the many queries where both systems score 0) end up, and
-    # therefore which way the class balance leans.
-    aggregate["label"] = (aggregate["bm25"] > (aggregate["semantic"]) + epsilon).map({
+    # Renamed to avoid a float column called `bm25` sitting next to a
+    # `label` column whose values are the string "bm25".
+    aggregate = aggregate.rename(columns={"bm25": "ndcg_bm25", "semantic": "ndcg_semantic"})
+
+    # Strategy A (gap-based labelling) with a SYMMETRIC margin: a system
+    # wins the label only by beating the other by more than epsilon.
+    # Queries inside the neutral band are not labelled at all and are
+    # dropped -- which is what "the threshold avoids labeling near-ties"
+    # actually requires. An asymmetric rule ("X otherwise") would instead
+    # dump every ambiguous case into one class, inflating it.
+    #
+    # This also disposes of the queries where both systems score 0, i.e.
+    # neither retrieved the (usually single) judged relevant passage in its
+    # top 10: their gap is 0, so they fall in the band. Those carry no
+    # routing signal -- whichever system you pick, the outcome is identical
+    # -- so training on them would just be fitting noise.
+    gap = aggregate["ndcg_bm25"] - aggregate["ndcg_semantic"]
+    decided = aggregate[gap.abs() > epsilon].copy()
+    decided["label"] = (decided["ndcg_bm25"] > decided["ndcg_semantic"]).map({
         True: "bm25",
         False: "semantic"
     })
-    # Keep the two per-query nDCG values, not just the label they collapse
-    # into: they cost nothing extra (the pivot already computed them) and
-    # they are what tells apart a genuine SEMANTIC win from a 0-0 tie, which
-    # this rule also labels "semantic". Renamed to avoid a float column
-    # called `bm25` sitting next to a `label` column whose values are "bm25".
-    aggregate = aggregate.rename(columns={"bm25": "ndcg_bm25", "semantic": "ndcg_semantic"})
-    return queries_df.merge(aggregate[["qid", "label", "ndcg_bm25", "ndcg_semantic"]],
-                            on="qid", how="left")
+
+    dropped = len(aggregate) - len(decided)
+    both_zero = int(((aggregate["ndcg_bm25"] == 0) & (aggregate["ndcg_semantic"] == 0)).sum())
+    print(f"  {len(aggregate)} evaluated, {dropped} dropped as near-ties "
+          f"({dropped / max(len(aggregate), 1):.1%}), of which {both_zero} scored 0-0")
+
+    # inner join: near-tie queries leave the dataset entirely.
+    return queries_df.merge(decided[["qid", "label", "ndcg_bm25", "ndcg_semantic"]],
+                            on="qid", how="inner")
 
 
 MSMARCO_DIR = Path("/data/collections/MSMARCO/passage")
@@ -66,6 +80,7 @@ def build_split(queries_file, qrels_file, qrels_sep, out_path, epsilon=EPSILON):
 
     labeled_queries = generate_labels(queries_df, qrels_df, epsilon)
     labeled_queries.to_parquet(out_path, index=False)
+    print(f"  kept {len(labeled_queries)} labelled queries")
     print(labeled_queries["label"].value_counts().to_string())
     return labeled_queries
 
