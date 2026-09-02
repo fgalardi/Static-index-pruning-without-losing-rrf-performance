@@ -17,3 +17,12 @@ labeled_queries_dev.parquet
 routing_model_neural
 query_routing
 *_qpptk_cache/
+
+# generated artifacts: trained heads/models and cached query embeddings
+artifacts/
+# per-collection indexes, runs and results (zero-shot BEIR experiment)
+indexes/
+results/
+runs/
+labeled_queries_dl19.parquet
+features.parquet

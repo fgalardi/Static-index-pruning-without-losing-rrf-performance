@@ -1,6 +1,7 @@
 import argparse
 import os
 import sys
+from pathlib import Path
 
 import joblib
 import numpy as np
@@ -34,6 +35,12 @@ EMBEDDERS = {
 }
 
 HEADS = ("logreg", "mlp")
+
+# Generated artifacts live under a single directory so one .gitignore line
+# ("artifacts/") covers all of them. Relative to the project root, like the
+# rest of the project's paths.
+HEADS_DIR = Path("./artifacts/heads")
+EMBEDDINGS_DIR = Path("./artifacts/embeddings")
 
 
 class TorchMLPHead:
@@ -194,7 +201,7 @@ class NeuralRouter:
         self.batch_size = batch_size
         # One artifact per (encoder, head) so the variants don't overwrite
         # each other.
-        self.model_dir = model_dir or f"./routing_head_{encoder}_{head}.joblib"
+        self.model_dir = str(model_dir or HEADS_DIR / f"routing_head_{encoder}_{head}.joblib")
         self._embedder = None
         self.head = None
 
@@ -214,6 +221,7 @@ class NeuralRouter:
                                    normalize_embeddings=self.normalize,
                                    show_progress_bar=True)
         if cache_path:
+            Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
             np.save(cache_path, emb)
         return emb
 
@@ -227,6 +235,7 @@ class NeuralRouter:
         y = encode_labels(train_df["label"])
 
         self.head = self._new_head().fit(X, y)
+        Path(self.model_dir).parent.mkdir(parents=True, exist_ok=True)
         joblib.dump(self.head, self.model_dir)
         print(f"head saved to {self.model_dir}")
 
@@ -275,7 +284,7 @@ def main():
     # Encoding is the only real cost, and the cache key depends on the
     # encoder alone: embeddings don't change when the head does, so trying
     # both heads re-encodes nothing.
-    cache = None if args.no_cache else f"./query_emb_{args.encoder}_train.npy"
+    cache = None if args.no_cache else str(EMBEDDINGS_DIR / f"query_emb_{args.encoder}_train.npy")
     router.train(train_df, eval_df, cache_path=cache)
 
 

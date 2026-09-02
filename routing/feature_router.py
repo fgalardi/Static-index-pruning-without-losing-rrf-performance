@@ -1,5 +1,6 @@
 import os
 import sys
+from pathlib import Path
 
 import joblib
 import pandas as pd
@@ -11,6 +12,10 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.feature_groups import ID2LABEL, NON_FEATURE_COLUMNS, encode_labels, feature_columns
 
 MODEL_TYPES = ("xgboost", "lightgbm", "logreg")
+
+# Same artifacts/ tree the neural router writes into, so a single
+# .gitignore line covers every generated model.
+MODELS_DIR = Path("./artifacts/models")
 
 
 def _build_model(model_type, **params):
@@ -50,11 +55,12 @@ class FeatureRouter:
         # variant is a Pipeline whose fitted imputer/scaler statistics have
         # no native serialization at all. joblib round-trips all three.
         # One file per model type so the variants don't overwrite each other.
-        self.model_path = model_path or f"./feature_router_{model_type}.joblib"
+        self.model_path = str(model_path or MODELS_DIR / f"feature_router_{model_type}.joblib")
         self.model = _build_model(model_type, **model_params)
 
     def train(self, train_dataset, labels):
         self.model.fit(train_dataset, labels)
+        Path(self.model_path).parent.mkdir(parents=True, exist_ok=True)
         joblib.dump(self.model, self.model_path)
         return self.model
 
