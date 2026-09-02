@@ -1,3 +1,4 @@
+import argparse
 import os
 import sys
 
@@ -31,6 +32,8 @@ EMBEDDERS = {
     "minilm": ("./all-MiniLM-L6-v2", "", False),
     "distilbert": ("./distilbert-router-base", "", False),
 }
+
+HEADS = ("logreg", "mlp")
 
 
 class NeuralRouter:
@@ -124,13 +127,25 @@ class NeuralRouter:
 
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="Train the frozen-embedder query router")
+    parser.add_argument("--encoder", default="minilm", choices=list(EMBEDDERS),
+                        help="frozen sentence embedder (default: minilm)")
+    parser.add_argument("--head", default="logreg", choices=HEADS,
+                        help="classification head on top of the embeddings")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="re-encode the queries instead of reusing the cached embeddings")
+    args = parser.parse_args()
+
     train_df = pd.read_parquet("./labeled_queries.parquet")
     eval_df = pd.read_parquet("./labeled_queries_dev.parquet")
 
-    router = NeuralRouter(encoder="minilm", head="logreg")
-    # Encoding is the only real cost; cache it so trying the other head
-    # (or the other encoder) is instant afterwards.
-    router.train(train_df, eval_df, cache_path=f"./query_emb_{router.encoder}_train.npy")
+    router = NeuralRouter(encoder=args.encoder, head=args.head)
+    # Encoding is the only real cost, and the cache key depends on the
+    # encoder alone: embeddings don't change when the head does, so trying
+    # both heads re-encodes nothing.
+    cache = None if args.no_cache else f"./query_emb_{args.encoder}_train.npy"
+    router.train(train_df, eval_df, cache_path=cache)
 
 
 if __name__ == "__main__":
