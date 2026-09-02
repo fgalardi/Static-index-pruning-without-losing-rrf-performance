@@ -8,6 +8,7 @@ GPT-2, the T5 paraphraser, the sentence-transformer AND opens the BM25
 index at module level. Anything that only needs the column names/label
 mapping shouldn't pay that cost.
 """
+import numpy as np
 import pandas as pd
 
 # Columns that are identifiers/targets, never model features.
@@ -48,3 +49,36 @@ def encode_labels(labels: pd.Series) -> pd.Series:
 def feature_columns(df: pd.DataFrame) -> list:
     """The model-input columns of a features dataframe, in dataframe order."""
     return [c for c in df.columns if c not in NON_FEATURE_COLUMNS]
+
+
+TARGET_MODES = ("hard", "soft")
+
+# Temperature of the sigmoid used for soft targets. The nDCG gap spans
+# roughly [-1, 1]; with tau=0.1 a gap of 0.2 maps to 0.88, one of 0.05 to
+# 0.62, and a tie to 0.5. It plays the role epsilon plays for hard labels,
+# except it attenuates near-ties instead of discarding them.
+SOFT_TAU = 0.1
+
+
+def build_target(df: pd.DataFrame, mode: str = "hard", tau: float = SOFT_TAU):
+    """
+    The learning target, in whichever formulation is being used. Both
+    routers call this, so the definition of "what we are learning" lives in
+    exactly one place and cannot drift between them.
+
+    "hard": the 0/1 class from the `label` column, i.e. which retriever won
+        by more than epsilon. A query where the dense retriever wins by 0.5
+        and one where it wins by 0.06 are the same example.
+
+    "soft": sigmoid of the nDCG gap, in [0, 1], oriented like LABEL2ID so
+        that 1 means "semantic". Keeps the *magnitude* of the advantage, so
+        the loss naturally cares most about the queries where routing wrong
+        costs the most -- which is what actually matters, since the goal is
+        nDCG and not classification accuracy.
+    """
+    if mode == "hard":
+        return encode_labels(df["label"])
+    if mode == "soft":
+        gap = df["ndcg_semantic"] - df["ndcg_bm25"]
+        return 1.0 / (1.0 + np.exp(-gap / tau))
+    raise ValueError(f"Unknown target mode {mode!r}, choose one of {TARGET_MODES}")

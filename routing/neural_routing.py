@@ -13,7 +13,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import classification_report, confusion_matrix
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from data.feature_groups import ID2LABEL, encode_labels
+from data.feature_groups import ID2LABEL, TARGET_MODES, build_target, encode_labels
 
 # encoder -> (path, query prefix, whether to L2-normalise)
 #
@@ -62,7 +62,12 @@ class TorchMLPHead:
 
     def __init__(self, hidden_dim=256, epochs=100, batch_size=1024, lr=1e-3,
                  dropout=0.1, val_fraction=0.1, patience=5,
-                 random_state=42, verbose=True):
+                 random_state=42, verbose=True, target="hard"):
+        # "hard": 2 logits + cross-entropy over classes.
+        # "soft": 1 logit + BCE against a continuous target in [0, 1].
+        # The external API is identical either way, so nothing downstream
+        # needs to know which one is in use.
+        self.target = target
         self.hidden_dim = hidden_dim
         self.epochs = epochs
         self.batch_size = batch_size
@@ -79,21 +84,24 @@ class TorchMLPHead:
     def device(self):
         return "cuda" if torch.cuda.is_available() else "cpu"
 
-    def _build(self, in_dim, n_classes):
+    def _build(self, in_dim, out_dim):
         return torch.nn.Sequential(
             torch.nn.Linear(in_dim, self.hidden_dim),
             torch.nn.ReLU(),
             torch.nn.Dropout(self.dropout),
-            torch.nn.Linear(self.hidden_dim, n_classes),
+            torch.nn.Linear(self.hidden_dim, out_dim),
         )
 
     def fit(self, X, y):
         torch.manual_seed(self.random_state)
         rng = np.random.default_rng(self.random_state)
 
+        soft = self.target == "soft"
         X = np.asarray(X, dtype=np.float32)
-        y = np.asarray(y).astype(np.int64)
-        self.classes_ = np.unique(y)
+        y = np.asarray(y).astype(np.float32 if soft else np.int64)
+        # Classes are always {0, 1} = {bm25, semantic}; with soft targets
+        # they aren't present in y, so don't infer them from it.
+        self.classes_ = np.array([0, 1])
 
         # Held-out split for early stopping: with labels as noisy as these,
         # an MLP has enough capacity to start memorising noise.
@@ -107,10 +115,13 @@ class TorchMLPHead:
         train_idx_t = torch.from_numpy(train_idx).to(device)
         val_idx_t = torch.from_numpy(val_idx).to(device)
 
-        self.model_ = self._build(X.shape[1], len(self.classes_)).to(device)
+        self.model_ = self._build(X.shape[1], 1 if soft else 2).to(device)
         optimizer = torch.optim.Adam(self.model_.parameters(), lr=self.lr)
 
-        loss_fn = torch.nn.CrossEntropyLoss()
+        base_loss = torch.nn.BCEWithLogitsLoss() if soft else torch.nn.CrossEntropyLoss()
+
+        def loss_fn(logits, target):
+            return base_loss(logits.squeeze(1), target) if soft else base_loss(logits, target)
 
         best_loss, best_state, bad_epochs = float("inf"), None, 0
         for epoch in range(self.epochs):
@@ -144,6 +155,7 @@ class TorchMLPHead:
         return self
 
     def predict_proba(self, X):
+        """Always (n, 2), whatever the target mode, so callers don't care."""
         X = np.asarray(X, dtype=np.float32)
         device = self.device
         self.model_.to(device).eval()
@@ -151,7 +163,12 @@ class TorchMLPHead:
         with torch.no_grad():
             for start in range(0, len(X), 8192):
                 batch = torch.from_numpy(X[start:start + 8192]).to(device)
-                out.append(torch.softmax(self.model_(batch), dim=1).cpu().numpy())
+                logits = self.model_(batch)
+                if self.target == "soft":
+                    p = torch.sigmoid(logits).squeeze(1).cpu().numpy()
+                    out.append(np.column_stack([1.0 - p, p]))
+                else:
+                    out.append(torch.softmax(logits, dim=1).cpu().numpy())
         return np.vstack(out)
 
     def predict(self, X):
@@ -194,14 +211,26 @@ class NeuralRouter:
     dominated by the embedder's forward pass.
     """
 
-    def __init__(self, encoder="minilm", head="logreg", model_dir=None, batch_size=256):
+    def __init__(self, encoder="minilm", head="logreg", model_dir=None, batch_size=256,
+                 target="hard"):
+        if target not in TARGET_MODES:
+            raise ValueError(f"Unknown target {target!r}, choose one of {TARGET_MODES}")
+        # scikit-learn classifiers require integer labels, so the linear
+        # probe can only learn the hard formulation. Fail loudly here rather
+        # than deep inside sklearn's own validation.
+        if head == "logreg" and target == "soft":
+            raise ValueError("head='logreg' cannot take soft targets "
+                             "(LogisticRegression requires integer labels); "
+                             "use head='mlp' with target='soft'")
         self.encoder = encoder
         self.model_path, self.prefix, self.normalize = EMBEDDERS[encoder]
         self.head_kind = head
+        self.target = target
         self.batch_size = batch_size
-        # One artifact per (encoder, head) so the variants don't overwrite
+        # One artifact per (encoder, head, target) so the variants don't overwrite
         # each other.
-        self.model_dir = str(model_dir or HEADS_DIR / f"routing_head_{encoder}_{head}.joblib")
+        self.model_dir = str(model_dir
+                             or HEADS_DIR / f"routing_head_{encoder}_{head}_{target}.joblib")
         self._embedder = None
         self.head = None
 
@@ -228,11 +257,11 @@ class NeuralRouter:
     def _new_head(self):
         if self.head_kind == "logreg":
             return LogisticRegression(max_iter=1000)
-        return TorchMLPHead()
+        return TorchMLPHead(target=self.target)
 
     def train(self, train_df, eval_df=None, cache_path=None):
         X = self.embed(train_df["query"], cache_path)
-        y = encode_labels(train_df["label"])
+        y = build_target(train_df, self.target)
 
         self.head = self._new_head().fit(X, y)
         Path(self.model_dir).parent.mkdir(parents=True, exist_ok=True)
@@ -273,6 +302,10 @@ def main():
                         help="frozen sentence embedder (default: minilm)")
     parser.add_argument("--head", default="logreg", choices=HEADS,
                         help="classification head on top of the embeddings")
+    parser.add_argument("--target", default="hard", choices=TARGET_MODES,
+                        help="hard = 0/1 class from the label; soft = sigmoid of the "
+                             "nDCG gap, so the loss weights each query by how much "
+                             "routing it wrong would cost (needs --head mlp)")
     parser.add_argument("--no-cache", action="store_true",
                         help="re-encode the queries instead of reusing the cached embeddings")
     args = parser.parse_args()
@@ -280,7 +313,7 @@ def main():
     train_df = pd.read_parquet("./labeled_queries.parquet")
     eval_df = pd.read_parquet("./labeled_queries_dev.parquet")
 
-    router = NeuralRouter(encoder=args.encoder, head=args.head)
+    router = NeuralRouter(encoder=args.encoder, head=args.head, target=args.target)
     # Encoding is the only real cost, and the cache key depends on the
     # encoder alone: embeddings don't change when the head does, so trying
     # both heads re-encodes nothing.
