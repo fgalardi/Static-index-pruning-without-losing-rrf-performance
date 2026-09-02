@@ -11,7 +11,11 @@ mapping shouldn't pay that cost.
 import pandas as pd
 
 # Columns that are identifiers/targets, never model features.
-NON_FEATURE_COLUMNS = ["qid", "query", "label"]
+# ndcg_bm25 / ndcg_semantic are the per-query values label_generator derives
+# the label from: they come from the qrels, so feeding them to a model would
+# be straight target leakage. Listed here as a guard -- they are not part of
+# features.parquet today.
+NON_FEATURE_COLUMNS = ["qid", "query", "label", "ndcg_bm25", "ndcg_semantic"]
 
 # Same convention as routing/neural_routing.py, so both routers agree.
 LABEL2ID = {"bm25": 0, "semantic": 1}

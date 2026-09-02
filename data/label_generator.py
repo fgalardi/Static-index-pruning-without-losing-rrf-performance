@@ -15,11 +15,23 @@ def generate_labels(queries_df, qrels_df, epsilon, bm25=None, biencoder=None):
     bm25_retriever = (bm25 or BM25Retriever()).retriever(10)
     results_df = pt.Experiment([semantic_retriever, bm25_retriever], queries_df, qrels_df, eval_metrics=["ndcg_cut_10"], names=["semantic", "bm25"], perquery=True)
     aggregate = results_df.pivot(index="qid", columns="name", values="value").reset_index()
-    aggregate["label"] = (aggregate["semantic"] > (aggregate["bm25"]) + epsilon).map({
-        True: "semantic",
-        False: "bm25"
+    # Strategy A (gap-based labelling), as specified: BM25 has to *beat* the
+    # bi-encoder by more than epsilon to win the label; SEMANTIC is the
+    # default. Note which side the margin sits on -- it decides where ties
+    # (including the many queries where both systems score 0) end up, and
+    # therefore which way the class balance leans.
+    aggregate["label"] = (aggregate["bm25"] > (aggregate["semantic"]) + epsilon).map({
+        True: "bm25",
+        False: "semantic"
     })
-    return queries_df.merge(aggregate[["qid", "label"]], on="qid", how="left")
+    # Keep the two per-query nDCG values, not just the label they collapse
+    # into: they cost nothing extra (the pivot already computed them) and
+    # they are what tells apart a genuine SEMANTIC win from a 0-0 tie, which
+    # this rule also labels "semantic". Renamed to avoid a float column
+    # called `bm25` sitting next to a `label` column whose values are "bm25".
+    aggregate = aggregate.rename(columns={"bm25": "ndcg_bm25", "semantic": "ndcg_semantic"})
+    return queries_df.merge(aggregate[["qid", "label", "ndcg_bm25", "ndcg_semantic"]],
+                            on="qid", how="left")
 
 
 MSMARCO_DIR = Path("/data/collections/MSMARCO/passage")
