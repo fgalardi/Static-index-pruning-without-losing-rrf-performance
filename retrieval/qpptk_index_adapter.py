@@ -93,7 +93,21 @@ CACHE_DIR_SUFFIX = "_qpptk_cache"
 
 
 class IndexTerrierNoTira(IndexTerrier):
-    """Same as qpptk.IndexTerrier, minus the hard dependency on the `tira` package."""
+    """
+    qpptk.IndexTerrier without the hard dependency on the `tira` package,
+    and without its two pathological lazy initialisations.
+
+    Upstream's `_generate_doc_len_vector` walks all documents to build, in
+    pure Python: a structured array with an `object` column for the doc
+    names, a sort over it, and a dict keyed by every doc name. On a
+    collection the size of MS MARCO that is ~40 minutes of single-threaded
+    work -- and it is kept only in memory, so every process pays it again.
+
+    All it is ultimately needed for is mapping the ~10 docnos of a result
+    list to internal doc ids, which Terrier's own meta index does directly
+    through a reverse lookup. The overrides below keep the cheap numeric
+    doc-length vector and drop the rest.
+    """
 
     def init_pt_index(self):
         _index_file = os.path.join(self.index_dir, "data.properties")
@@ -101,6 +115,34 @@ class IndexTerrierNoTira(IndexTerrier):
             raise FileNotFoundError(f"The file {_index_file} doesn't exist")
         index_ref = pt.IndexRef.of(_index_file)
         return pt.IndexFactory.of(index_ref)
+
+    @property
+    def pt_index(self):
+        """The PyTerrier index, opened on demand for meta lookups."""
+        if getattr(self, "_pt_index", None) is None:
+            self._pt_index = self.init_pt_index()
+        return self._pt_index
+
+    def _generate_doc_len_vector(self):
+        # Numeric only, vectorised: seconds instead of tens of minutes.
+        n = len(self.docs_records)
+        ids = np.fromiter(self.docs_records.keys(), dtype=np.int64, count=n)
+        lens = np.fromiter((r.doc_len for r in self.docs_records.values()),
+                           dtype=np.uint32, count=n)
+        vec = np.zeros(int(ids.max()) + 1, dtype=np.uint32)
+        vec[ids] = lens
+        self.doc_len_vec = vec
+        # Deliberately not built; see the class docstring.
+        self.doc_name_vec = None
+        self.doc_name_id_dict = None
+        return self.doc_len_vec, None, None
+
+    def get_doc_ids_by_name(self, names_vec):
+        """docno -> internal doc id, via Terrier's reverse meta lookup
+        (IterDictIndexer indexes docno with meta_reverse enabled)."""
+        meta = self.pt_index.getMetaIndex()
+        return np.array([meta.getDocument("docno", str(n)) for n in names_vec],
+                        dtype=np.int64)
 
 
 class TerrierQueryTokenizer:
