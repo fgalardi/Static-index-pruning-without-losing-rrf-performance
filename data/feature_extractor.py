@@ -1,7 +1,7 @@
 import spacy
 import numpy
 import torch
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM, AutoModelForCausalLM, pipeline
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM, AutoModelForCausalLM
 from sentence_transformers import SentenceTransformer
 import sys
 import os
@@ -22,16 +22,19 @@ import math
 BATCH_SIZE = 128
 N_PARAPHRASES = 5
 
-# Without this the T5 pipeline and GPT-2 stay on the CPU, which is the
-# single biggest cause of slow feature extraction on a GPU machine.
-DEVICE = 0 if torch.cuda.is_available() else -1
+# Without this the generative models stay on the CPU, which is the single
+# biggest cause of slow feature extraction on a GPU machine.
 TORCH_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 #spacy pipeline for syntactic features
 nlp_syntactic = spacy.load("en_core_web_sm")
-#sentence paraphrase model
-paraphrase_pipeline = pipeline("text2text-generation", model="./t5_paraphrase",
-                               tokenizer="./t5_paraphrase", device=DEVICE)
+# Sentence paraphrase model. Used through the model directly rather than
+# transformers' pipeline(): recent versions dropped the
+# "text2text-generation" task, and calling generate() ourselves also
+# batches better and avoids the pipeline's per-call overhead.
+paraphrase_tokenizer = AutoTokenizer.from_pretrained("./t5_paraphrase")
+paraphrase_model = AutoModelForSeq2SeqLM.from_pretrained(
+    "./t5_paraphrase").to(TORCH_DEVICE).eval()
 #embedding model
 embedding_model = SentenceTransformer("./all-MiniLM-L6-v2")
 #language model
@@ -73,20 +76,20 @@ class BM25Context:
 def paraphrase_batch(sentences, n=N_PARAPHRASES):
     """:return: list (one entry per input) of lists of n paraphrases."""
     prompts = ["paraphrase: " + str(s) + " </s>" for s in sentences]
-    outputs = paraphrase_pipeline(
-        prompts,
-        max_length=256,
-        do_sample=True,
-        top_k=120,
-        top_p=0.95,
-        num_return_sequences=n,
-        batch_size=len(prompts),
-    )
-    # With a list input and num_return_sequences>1 the pipeline returns a
-    # list of lists; with a single input it may flatten. Normalise both.
-    if outputs and isinstance(outputs[0], dict):
-        outputs = [outputs[i:i + n] for i in range(0, len(outputs), n)]
-    return [[o["generated_text"] for o in group] for group in outputs]
+    enc = paraphrase_tokenizer(prompts, return_tensors="pt", padding=True,
+                               truncation=True, max_length=256)
+    enc = {k: v.to(TORCH_DEVICE) for k, v in enc.items()}
+    with torch.no_grad():
+        out = paraphrase_model.generate(**enc,
+                                        max_length=256,
+                                        do_sample=True,
+                                        top_k=120,
+                                        top_p=0.95,
+                                        num_return_sequences=n)
+    # generate() returns batch_size * n sequences, grouped by input: the
+    # first n belong to sentences[0], the next n to sentences[1], and so on.
+    texts = paraphrase_tokenizer.batch_decode(out, skip_special_tokens=True)
+    return [texts[i * n:(i + 1) * n] for i in range(len(prompts))]
 
 
 def perplexity_batch(queries):
