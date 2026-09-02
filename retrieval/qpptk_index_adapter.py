@@ -134,6 +134,12 @@ class TerrierQueryTokenizer:
             self._stem = lambda t: t.strip()
         self._tokeniser = autoclass("org.terrier.indexing.tokenisation.Tokeniser").getTokeniser()
 
+    def stem(self, term: str) -> str:
+        """Single term through the index's own stemmer. Needed by anything
+        that looks a term up in the Terrier lexicon, since the index stores
+        stemmed forms ('run', not 'running')."""
+        return self._stem(str(term))
+
     def tokenize_query(self, text: str) -> dict:
         """Returns {stemmed_term: count_in_query}, e.g. {'organ': 1, 'crime': 1}"""
         tokens = [self._stem(str(t)) for t in self._tokeniser.getTokens(str(text))]

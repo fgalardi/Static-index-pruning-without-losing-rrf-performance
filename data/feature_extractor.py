@@ -7,7 +7,7 @@ import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from retrieval.bm25_retriever import BM25Retriever
-from retrieval.qpptk_index_adapter import compute_post_retrieval_qpp_features
+from retrieval.qpptk_index_adapter import compute_post_retrieval_qpp_features, get_query_tokenizer
 # Column names / feature groups live in the lightweight data.feature_groups
 # module so that ablation.py & feature_router.py can import them without
 # loading spacy/GPT-2/T5/the BM25 index. Re-exported here for convenience.
@@ -62,6 +62,15 @@ class BM25Context:
         self.index_path = self.bm25.index_path
         self.index = self.bm25.index()
         self.retriever = self.bm25.retriever(num_results)
+        # Cached because each of these is a JVM call, and get_idf_term runs
+        # once per query term.
+        self.lexicon = self.index.getLexicon()
+        self.num_docs = self.index.getCollectionStatistics().getNumberOfDocuments()
+        self._tokenizer = get_query_tokenizer(self.index_path)
+
+    def stem(self, term):
+        """The index's own stemmer, so lexicon lookups actually match."""
+        return self._tokenizer.stem(term)
 
 
 # --------------------------------------------------------------------------
@@ -184,9 +193,20 @@ def post_retrieval_features_batch(qids, queries, ctx):
 # --------------------------------------------------------------------------
 
 def get_idf_term(term, ctx):
-    df = ctx.index.getLexicon()[term].getDocumentFrequency()
-    N = ctx.index.getCollectionStatistics().getNumberOfDocuments()
-    return math.log((N + 1) / (df + 1))
+    """
+    IDF from the Terrier lexicon.
+
+    The term is stemmed with the index's own pipeline first: the index was
+    built with the Porter stemmer, so a raw spaCy surface form ("running")
+    is not in the lexicon ("run") and the lookup would raise. Terms that
+    are genuinely absent from the corpus get df=0, i.e. maximum IDF, rather
+    than crashing the extraction.
+    """
+    try:
+        df = ctx.lexicon[ctx.stem(term)].getDocumentFrequency()
+    except KeyError:
+        df = 0
+    return math.log((ctx.num_docs + 1) / (df + 1))
 
 def idf_features(doc, ctx):
     terms = [t.text.lower() for t in doc if t.is_alpha and not t.is_stop]
