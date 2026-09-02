@@ -74,8 +74,10 @@ from pathlib import Path
 
 import numpy as np
 import pyterrier as pt
+from scipy import sparse
 
-from qpptk import IndexTerrier, LocalManagerPredictorPost, LocalManagerRetrieval, Config
+from qpptk import (IndexTerrier, LocalManagerPredictorPost, LocalManagerRetrieval,
+                   Config, pickle_load_obj)
 
 # NOTE: `jnius` (autoclass/cast) is deliberately imported lazily, inside the
 # functions that need it, and only *after* pyterrier has had a chance to
@@ -143,6 +145,23 @@ class IndexTerrierNoTira(IndexTerrier):
         meta = self.pt_index.getMetaIndex()
         return np.array([meta.getDocument("docno", str(n)) for n in names_vec],
                         dtype=np.int64)
+
+    def initialize_full_postings_sparse_mat(self, generate):
+        """
+        Works around a bug upstream: the full postings matrix is written
+        with `sparse.save_npz(...)` but read back with `pickle_load_obj`,
+        which appends ".pkl" to the filename. It therefore looks for
+        `full_terms_postings_mat.npz.pkl`, never finds it, and either
+        rebuilds the matrix from scratch or raises -- so the cache is never
+        actually reused. Load it with the matching scipy call instead.
+        """
+        mat_file = os.path.join(self.stats_index_dir, "full_terms_postings_mat.npz")
+        map_file = os.path.join(self.stats_index_dir, "full_terms_mapping.pkl")
+        if os.path.isfile(mat_file) and os.path.isfile(map_file):
+            self.terms_postings_mat = sparse.load_npz(mat_file)
+            self.terms_mapping_in_mat = pickle_load_obj(map_file)
+            return
+        return super().initialize_full_postings_sparse_mat(generate)
 
 
 class TerrierQueryTokenizer:
@@ -229,14 +248,26 @@ def get_qpp_index(terrier_index_dir, cache_dir=None) -> IndexTerrierNoTira:
     cache_dir = Path(cache_dir) if cache_dir else _cache_dir_for(terrier_index_dir)
     key = (terrier_index_dir, str(cache_dir))
     if key in _INDEX_CACHE:
-        return _INDEX_CACHE[key]
+        cached = _INDEX_CACHE[key]
+        # Failures are cached too. Without this, a broken index would be
+        # rebuilt from scratch for EVERY query -- hundreds of MB of pickles
+        # reloaded each time -- while the caller's try/except quietly
+        # turned each failure into a None feature.
+        if isinstance(cached, Exception):
+            raise cached
+        return cached
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     read_only = _cache_is_complete(cache_dir)
     if not read_only:
         logger.info(f"Generating qpptk index cache for {terrier_index_dir} in {cache_dir} (first run only)")
-    index = IndexTerrierNoTira(terrier_index_dir=terrier_index_dir, stats_index_path=str(cache_dir),
-                               read_only=read_only)
+    try:
+        index = IndexTerrierNoTira(terrier_index_dir=terrier_index_dir,
+                                   stats_index_path=str(cache_dir),
+                                   read_only=read_only)
+    except Exception as e:
+        _INDEX_CACHE[key] = e
+        raise
     _INDEX_CACHE[key] = index
     return index
 
