@@ -352,9 +352,11 @@ def main():
     # Set SAMPLE_SIZE to None to use everything.
     SAMPLE_SIZE = 100_000
     if SAMPLE_SIZE and len(queries_df) > SAMPLE_SIZE:
-        queries_df = queries_df.groupby("label", group_keys=False).apply(
-            lambda g: g.sample(int(round(SAMPLE_SIZE * len(g) / len(queries_df))),
-                               random_state=42))
+        # groupby(...).sample keeps the class proportions and, unlike
+        # groupby(...).apply, doesn't trip pandas' deprecation of operating
+        # on the grouping column.
+        queries_df = queries_df.groupby("label", group_keys=False).sample(
+            frac=SAMPLE_SIZE / len(queries_df), random_state=42)
         print(f"sampled {len(queries_df)} queries (stratified by label)")
 
     features_df = features(queries_df)
