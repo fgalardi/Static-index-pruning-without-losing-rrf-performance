@@ -73,6 +73,11 @@ class BM25Context:
         """The index's own stemmer, so lexicon lookups actually match."""
         return self._tokenizer.stem(term)
 
+    def tokenize(self, text):
+        """The query as index-matching terms: Terrier's tokeniser plus the
+        index's stemmer. The same segmentation the documents received."""
+        return self._tokenizer.tokens(text)
+
 
 # --------------------------------------------------------------------------
 # Batched versions of the expensive steps.
@@ -195,27 +200,43 @@ def post_retrieval_features_batch(qids, queries, ctx):
 
 def get_idf_term(term, ctx):
     """
-    IDF from the Terrier lexicon.
+    IDF of an already-stemmed term, from the Terrier lexicon.
 
-    The term is stemmed with the index's own pipeline first: the index was
-    built with the Porter stemmer, so a raw spaCy surface form ("running")
-    is not in the lexicon ("run") and the lookup would raise. Terms that
-    are genuinely absent from the corpus get df=0, i.e. maximum IDF, rather
-    than crashing the extraction.
+    :return: None if the term is not in the lexicon. That covers two cases,
+        both of which the index itself ignores: Terrier stopwords, dropped
+        at indexing time, and terms genuinely absent from the corpus.
     """
     try:
-        df = ctx.lexicon[ctx.stem(term)].getDocumentFrequency()
+        df = ctx.lexicon[term].getDocumentFrequency()
     except KeyError:
-        df = 0
+        return None
     return math.log((ctx.num_docs + 1) / (df + 1))
 
-def idf_features(doc, ctx):
-    terms = [t.text.lower() for t in doc if t.is_alpha and not t.is_stop]
-    if not terms:
+
+def idf_features(query, ctx):
+    """
+    IDF statistics over the query terms *as the index sees them*: tokenised
+    with Terrier's tokeniser and stemmed with the index's stemmer, then
+    restricted to terms actually present in the lexicon.
+
+    Takes the raw query string rather than the spaCy doc on purpose. spaCy
+    is a linguistic tokeniser -- it splits contractions ("don't" -> "do" +
+    "n't"), keeps non-ASCII letters, and uses its own stopword list -- so
+    it produces forms the indexer would never have stored, which then look
+    like unseen terms. Using the index's own pipeline makes queries and
+    documents agree by construction.
+
+    Terms missing from the lexicon are dropped rather than assigned a
+    fabricated maximum IDF: they contribute nothing to BM25 either, and
+    counting them would inflate avg/max in the wrong direction (a Terrier
+    stopword is very common, not very rare).
+    """
+    idfs = [idf for idf in (get_idf_term(t, ctx) for t in ctx.tokenize(query))
+            if idf is not None]
+    if not idfs:
         return {"avg_idf": 0.0, "max_idf": 0.0, "min_idf": 0.0, "idf_variance": 0.0}
 
-    idfs = numpy.array([get_idf_term(t, ctx) for t in terms])
-
+    idfs = numpy.array(idfs)
     return {
         "avg_idf": float(idfs.mean()),
         "max_idf": float(idfs.max()),
@@ -334,7 +355,7 @@ def features(queries_df, ctx=None, batch_size=BATCH_SIZE, verbose=True):
             }
             feat.update(pos_tag_features(doc))
             feat.update(entity_features(doc))
-            feat.update(idf_features(doc, ctx))
+            feat.update(idf_features(queries[i], ctx))
             feat.update(post_retrieval[i])
             rows.append(feat)
 

@@ -201,11 +201,16 @@ class TerrierQueryTokenizer:
         stemmed forms ('run', not 'running')."""
         return self._stem(str(term))
 
+    def tokens(self, text: str) -> list:
+        """The query as a list of index-matching terms: Terrier's own
+        tokeniser followed by the index's stemmer, so the forms are exactly
+        the ones stored in the lexicon."""
+        tokens = [self._stem(str(t)) for t in self._tokeniser.getTokens(str(text))]
+        return [t for t in tokens if t]
+
     def tokenize_query(self, text: str) -> dict:
         """Returns {stemmed_term: count_in_query}, e.g. {'organ': 1, 'crime': 1}"""
-        tokens = [self._stem(str(t)) for t in self._tokeniser.getTokens(str(text))]
-        tokens = [t for t in tokens if t]
-        return dict(Counter(tokens))
+        return dict(Counter(self.tokens(text)))
 
 
 class _SingleQueryContainer:

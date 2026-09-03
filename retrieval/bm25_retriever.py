@@ -4,24 +4,23 @@ import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.dataset_loader import load_msmarco_corpus
-import re
 
-def clean_terrier_query(row):
-    """
-    Strips characters Terrier's query parser treats as operators (":" for
-    fields, "+"/"-", "^", quotes) so they are read as plain text.
-
-    NOTE the argument is the whole ROW, not the query string: that is what
-    pt.apply.query hands to its function ("a Panda Series or dict
-    representing the attributes of the query"). Taking it as a string and
-    calling str() on it silently produced the Series' repr -- column names,
-    dtype and all -- and fed that to BM25 as the query.
-    """
-    q = str(row["query"])
-    q = q.replace(":", " ")
-    q = re.sub(r"[^A-Za-z0-9\s]", " ", q)
-    q = re.sub(r"\s+", " ", q).strip()
-    return q
+# Queries are put through pt.rewrite.tokenise() before retrieval, i.e.
+# Terrier's OWN tokeniser -- the one that built the index. That guarantees
+# by construction that queries and documents are segmented identically, and
+# it also disposes of the characters Terrier's query parser would otherwise
+# read as operators (":" for fields, "+"/"-", "^", quotes), since the
+# tokeniser emits alphanumeric tokens only.
+#
+# The previous hand-rolled regex approximated this, but tokenised
+# differently from the index in edge cases (contractions, non-ASCII), and
+# being wired through pt.apply.query it received the whole ROW rather than
+# the query string -- silently feeding BM25 the Series' repr.
+#
+# Note matchop=False is deliberate: matchop wraps terms so they match
+# literally, which is meant for pretokenised indexes and would BYPASS the
+# term pipeline. Without it the tokens go through the index's own
+# stopword+Porter pipeline, which is what keeps them aligned.
 
 class BM25Retriever:
     def __init__(self, index_path=None):
@@ -45,7 +44,7 @@ class BM25Retriever:
         index = pt.IndexFactory.of(str(self.index_path))
 
         #retriever
-        return (pt.apply.query(clean_terrier_query) >> pt.terrier.Retriever(index, wmodel="BM25",num_results=num_results))
+        return (pt.rewrite.tokenise() >> pt.terrier.Retriever(index, wmodel="BM25", num_results=num_results))
     
     def transformer(self,num_results):
         retriever = self.retriever(num_results)
