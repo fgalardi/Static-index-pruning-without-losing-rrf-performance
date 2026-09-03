@@ -94,8 +94,26 @@ class evaluator:
         id/text/target columns (tolerant to any of them being absent)."""
         return queries_df.drop(columns=[c for c in NON_FEATURE_COLUMNS if c in queries_df.columns])
 
-    def evaluate_rankings(self, queries_df, qrels_df, save_dir="./runs", metrics_path=None):
+    def systems(self):
+        """name -> transformer, for every system this evaluator can compare."""
+        return {
+            "random": self.random_retriever,
+            "neural_router": self.neuralrouter_retriever,
+            "feature_router": self.featurerouter_retriever,
+            "prompt_router": self.promptrouter_retriever,
+            "confidence_router": self.confidencerouter_retriever,
+            "oracle": self.oracle_retriever,
+            "bm25": self.bm25_retriever,
+            "biencoder": self.biencoder_retriever,
+            "rrf": self.rrf_retriever,
+        }
+
+    def evaluate_rankings(self, queries_df, qrels_df, save_dir="./runs", metrics_path=None,
+                          only=None):
         """
+        :param only: names of the systems to run (see systems()). Defaults to
+            all of them -- which includes prompt_router, i.e. loading a 32B
+            model, so pass an explicit subset when that isn't wanted.
         :param save_dir: directory where PyTerrier writes one TREC-format run
             file per system (named after `names`). save_mode="reuse" means an
             already-present run is loaded from disk instead of re-running
@@ -112,18 +130,20 @@ class evaluator:
         if save_dir:
             os.makedirs(save_dir, exist_ok=True)
 
+        available = self.systems()
+        names = list(only) if only else list(available)
+        unknown = [n for n in names if n not in available]
+        if unknown:
+            raise ValueError(f"Unknown system(s) {unknown}; available: {list(available)}")
+
         results = pt.Experiment(
-            [self.random_retriever, self.neuralrouter_retriever, self.featurerouter_retriever,
-             self.promptrouter_retriever, self.confidencerouter_retriever,
-             self.oracle_retriever, self.bm25_retriever, self.biencoder_retriever,
-             self.rrf_retriever],
+            [available[n] for n in names],
             queries_df, qrels_df,
             eval_metrics=["ndcg_cut_10", "recip_rank_cut_10", "map_cut_100"],
-            names=["random", "neural_router", "feature_router", "prompt_router",
-                   "confidence_router", "oracle", "bm25", "biencoder", "rrf"],
+            names=names,
             perquery=True,
             save_dir=save_dir,
-            save_mode="reuse", 
+            save_mode="reuse",
             save_format="trec")
         # perquery=True returns long format (qid, name, measure, value), so
         # the metric names are values of the 'measure' column, not columns.
