@@ -1,3 +1,4 @@
+import argparse
 import spacy
 import numpy
 import torch
@@ -344,24 +345,32 @@ def features(queries_df, ctx=None, batch_size=BATCH_SIZE, verbose=True):
 
 
 def main():
-    queries_df = pd.read_parquet("./labeled_queries.parquet")
+    parser = argparse.ArgumentParser(description="Extract routing features for a labelled query set")
+    parser.add_argument("--input", default="./labeled_queries.parquet",
+                        help="labelled queries parquet (needs qid/query/label)")
+    parser.add_argument("--output", default="./features.parquet")
+    parser.add_argument("--index", default=None,
+                        help="Terrier index directory; defaults to the MS MARCO one")
+    # Feature extraction is the slowest stage of the pipeline, so the
+    # training set is subsampled by default. Evaluation sets are small and
+    # must be used whole -- pass --sample 0 for those.
+    parser.add_argument("--sample", type=int, default=100_000,
+                        help="stratified subsample size; 0 uses every query")
+    args = parser.parse_args()
 
-    # Feature extraction is the slowest stage of the pipeline. A few tens of
-    # thousands of stratified queries train the routers about as well as the
-    # full set, so subsample here rather than waiting days for all of them.
-    # Set SAMPLE_SIZE to None to use everything.
-    SAMPLE_SIZE = 100_000
-    if SAMPLE_SIZE and len(queries_df) > SAMPLE_SIZE:
+    queries_df = pd.read_parquet(args.input)
+
+    if args.sample and len(queries_df) > args.sample:
         # groupby(...).sample keeps the class proportions and, unlike
         # groupby(...).apply, doesn't trip pandas' deprecation of operating
         # on the grouping column.
         queries_df = queries_df.groupby("label", group_keys=False).sample(
-            frac=SAMPLE_SIZE / len(queries_df), random_state=42)
+            frac=args.sample / len(queries_df), random_state=42)
         print(f"sampled {len(queries_df)} queries (stratified by label)")
 
-    features_df = features(queries_df)
-    features_df.to_parquet("./features.parquet", index=False)
-    print(f"wrote ./features.parquet with {len(features_df)} rows")
+    features_df = features(queries_df, BM25Context(args.index))
+    features_df.to_parquet(args.output, index=False)
+    print(f"wrote {args.output} with {len(features_df)} rows")
 
 if __name__ == "__main__":
     main()
