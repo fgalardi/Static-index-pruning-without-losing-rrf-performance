@@ -6,8 +6,18 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.dataset_loader import load_msmarco_corpus
 import re
 
-def clean_terrier_query(q):
-    q = str(q)
+def clean_terrier_query(row):
+    """
+    Strips characters Terrier's query parser treats as operators (":" for
+    fields, "+"/"-", "^", quotes) so they are read as plain text.
+
+    NOTE the argument is the whole ROW, not the query string: that is what
+    pt.apply.query hands to its function ("a Panda Series or dict
+    representing the attributes of the query"). Taking it as a string and
+    calling str() on it silently produced the Series' repr -- column names,
+    dtype and all -- and fed that to BM25 as the query.
+    """
+    q = str(row["query"])
     q = q.replace(":", " ")
     q = re.sub(r"[^A-Za-z0-9\s]", " ", q)
     q = re.sub(r"\s+", " ", q).strip()
