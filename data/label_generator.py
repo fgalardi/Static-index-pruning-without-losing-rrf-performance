@@ -70,10 +70,19 @@ SPLITS = {
              "./labeled_queries_dl19.parquet"),
 }
 
+# Splits fetched through ir_datasets rather than from the shared disk.
+# dl20 is the natural companion to dl19: same corpus (MS MARCO passage v1),
+# same NIST deep-pooled graded judgements, 54 judged topics against dl19's
+# 43. Together they roughly double the evaluation material.
+# NOTE there is no dl21+: TREC DL 2021 onwards moved to MS MARCO **v2**,
+# a different collection (~138M passages, incompatible docnos), so its
+# qrels point at documents this index doesn't contain.
+IRDS_SPLITS = {
+    "dl20": ("irds:msmarco-passage/trec-dl-2020", "./labeled_queries_dl20.parquet"),
+}
 
-def build_split(queries_file, qrels_file, qrels_sep, out_path, epsilon=EPSILON):
-    queries_df = load_msmarco_queries(MSMARCO_DIR / queries_file)
-    qrels_df = load_msmarco_qrels(MSMARCO_DIR / qrels_file, sep=qrels_sep)
+
+def _label_and_save(queries_df, qrels_df, out_path, epsilon=EPSILON):
     valid_qids = set(qrels_df["qid"].unique())
     queries_df = queries_df[queries_df["qid"].isin(valid_qids)]
     print(f"{out_path}: {len(queries_df)} judged queries")
@@ -85,12 +94,29 @@ def build_split(queries_file, qrels_file, qrels_sep, out_path, epsilon=EPSILON):
     return labeled_queries
 
 
+def build_split(queries_file, qrels_file, qrels_sep, out_path, epsilon=EPSILON):
+    return _label_and_save(load_msmarco_queries(MSMARCO_DIR / queries_file),
+                           load_msmarco_qrels(MSMARCO_DIR / qrels_file, sep=qrels_sep),
+                           out_path, epsilon)
+
+
+def build_irds_split(dataset_id, out_path, epsilon=EPSILON):
+    ds = pt.get_dataset(dataset_id)
+    return _label_and_save(ds.get_topics(), ds.get_qrels(), out_path, epsilon)
+
+
 def main():
-    # Optionally restrict to some splits: python data/label_generator.py dl19
-    names = sys.argv[1:] or list(SPLITS)
+    # Optionally restrict to some splits: python data/label_generator.py dl19 dl20
+    names = sys.argv[1:] or list(SPLITS) + list(IRDS_SPLITS)
     for name in names:
         print(f"\n=== {name} ===")
-        build_split(*SPLITS[name])
+        if name in SPLITS:
+            build_split(*SPLITS[name])
+        elif name in IRDS_SPLITS:
+            build_irds_split(*IRDS_SPLITS[name])
+        else:
+            raise ValueError(f"Unknown split {name!r}; "
+                             f"available: {list(SPLITS) + list(IRDS_SPLITS)}")
 
 
 if __name__ == "__main__":
