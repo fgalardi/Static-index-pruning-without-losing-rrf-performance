@@ -139,7 +139,11 @@ class evaluator:
         results = pt.Experiment(
             [available[n] for n in names],
             queries_df, qrels_df,
-            eval_metrics=["ndcg_cut_10", "recip_rank_cut_10", "map_cut_100"],
+            # recip_rank takes no cutoff in trec_eval; since every run here
+            # is NUM_RESULTS deep, recip_rank over the run is MRR@NUM_RESULTS.
+            # Same reasoning for map: a @100 cutoff on a 10-document run
+            # would just be map@10 under a misleading name.
+            eval_metrics=["ndcg_cut_10", "recip_rank", "map_cut_10"],
             names=names,
             perquery=True,
             save_dir=save_dir,
