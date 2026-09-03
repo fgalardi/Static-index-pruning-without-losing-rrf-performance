@@ -34,18 +34,25 @@ RRF_K = 60
 
 
 class evaluator:
-    def __init__(self, router=None, bm25=None, biencoder=None):
-        """:param bm25/biencoder: retrievers for the collection under
-        evaluation. Default to the MS MARCO indexes; the zero-shot BEIR
-        driver passes per-collection ones. The routers are deliberately NOT
-        parameterised -- they load the models trained on MS MARCO and are
-        applied unchanged, which is what makes those runs zero-shot."""
+    def __init__(self, router=None, bm25=None, biencoder=None,
+                 neuralrouter=None, featurerouter=None):
+        """
+        :param bm25/biencoder: retrievers for the collection under
+            evaluation. Default to the MS MARCO indexes; the zero-shot BEIR
+            driver passes per-collection ones.
+        :param neuralrouter/featurerouter: which trained variant to
+            evaluate, e.g. NeuralRouter(head="mlp", target="soft"). The
+            defaults must match an artifact that actually exists in
+            artifacts/. Note the routers themselves are never re-fitted
+            here: they load models trained on MS MARCO and are applied
+            unchanged, which is what makes the BEIR runs zero-shot.
+        """
         self.biencoder = biencoder or BiEncoderRetriever()
         self.bm25 = bm25 or BM25Retriever()
 
-        self.neuralrouter = NeuralRouter()
+        self.neuralrouter = neuralrouter or NeuralRouter()
 
-        self.featurerouter = FeatureRouter()
+        self.featurerouter = featurerouter or FeatureRouter()
 
         # Cheap to construct: the 32B model is only loaded on first use
         # (see PromptBasedRouter.llm).

@@ -23,8 +23,11 @@ import pandas as pd
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.dataset_loader import load_msmarco_qrels
+from data.feature_groups import TARGET_MODES
 from data.label_generator import MSMARCO_DIR
 from evaluation.evaluator import evaluator
+from routing.feature_router import MODEL_TYPES, FeatureRouter
+from routing.neural_routing import EMBEDDERS, HEADS, NeuralRouter
 
 FEATURES = "./features_dl19.parquet"
 QRELS = MSMARCO_DIR / "2019qrels-pass.txt"
@@ -37,6 +40,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--with-prompt-router", action="store_true",
                         help="also evaluate the LLM router (loads Qwen3-32B on 2 GPUs)")
+    # These must name variants that were actually trained: the artifact
+    # file is keyed by the combination.
+    parser.add_argument("--neural-encoder", default="minilm", choices=list(EMBEDDERS))
+    parser.add_argument("--neural-head", default="logreg", choices=HEADS)
+    parser.add_argument("--neural-target", default="hard", choices=TARGET_MODES)
+    parser.add_argument("--feature-model", default="xgboost", choices=MODEL_TYPES)
+    parser.add_argument("--feature-target", default="hard", choices=TARGET_MODES)
     args = parser.parse_args()
 
     # The topics frame carries the features (feature_router), the query text
@@ -50,7 +60,11 @@ def main():
     if args.with_prompt_router:
         systems.append("prompt_router")
 
-    ev = evaluator()
+    ev = evaluator(
+        neuralrouter=NeuralRouter(encoder=args.neural_encoder,
+                                  head=args.neural_head,
+                                  target=args.neural_target),
+        featurerouter=FeatureRouter(args.feature_model, target=args.feature_target))
     pivot = ev.evaluate_rankings(topics, qrels,
                                  save_dir="./runs/dl19",
                                  metrics_path="./results_dl19_per_query.csv",
