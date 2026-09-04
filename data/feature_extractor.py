@@ -316,16 +316,21 @@ def features(queries_df, ctx=None, batch_size=BATCH_SIZE, verbose=True):
         Defaults to the MS MARCO index.
     :param batch_size: queries per batch through spaCy / T5 / SBERT / GPT-2
         and per BM25 retrieval call.
+
+    A `label` column is copied through when present but is not required:
+    applying a trained router only needs the features, and the zero-shot
+    BEIR runs have no labels because they have no oracle.
     """
     ctx = ctx or BM25Context()
     rows = []
     total = len(queries_df)
+    has_labels = "label" in queries_df.columns
 
     for start in range(0, total, batch_size):
         chunk = queries_df.iloc[start:start + batch_size]
         qids = chunk["qid"].tolist()
         queries = [str(q) for q in chunk["query"].tolist()]
-        labels = chunk["label"].tolist()
+        labels = chunk["label"].tolist() if has_labels else None
 
         # nlp.pipe parses the whole batch in one go instead of one call per query
         docs = list(nlp_syntactic.pipe(queries, batch_size=batch_size))
@@ -351,8 +356,9 @@ def features(queries_df, ctx=None, batch_size=BATCH_SIZE, verbose=True):
                 "noun_phrase_density": noun_phrase_density(doc),
                 "semantic_density": semantic_density(doc),
                 "token_distribution_entropy": token_distribution_entropy(doc),
-                "label": labels[i],
             }
+            if has_labels:
+                feat["label"] = labels[i]
             feat.update(pos_tag_features(doc))
             feat.update(entity_features(doc))
             feat.update(idf_features(queries[i], ctx))

@@ -59,6 +59,25 @@ class Collection:
         return f"Collection({self.name!r})"
 
 
+BEIR_URL = "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/{name}.zip"
+
+
+def ensure_downloaded(name):
+    """
+    BEIR ships as zip archives that GenericDataLoader expects already
+    unpacked; nothing in the library fetches them for you. Downloads once
+    and returns the directory, so a re-run is a no-op.
+    """
+    target = BEIR_ROOT / name
+    if target.exists():
+        return target
+    from beir import util
+    BEIR_ROOT.mkdir(parents=True, exist_ok=True)
+    print(f"  downloading {name} into {BEIR_ROOT}")
+    util.download_and_unzip(BEIR_URL.format(name=name), str(BEIR_ROOT))
+    return target
+
+
 def load_beir_as_frames(name, split="test"):
     """
     BEIR's three dicts -> the three dataframes the rest of the project uses.
@@ -68,7 +87,7 @@ def load_beir_as_frames(name, split="test"):
 
     :return: (corpus_df[docno,text], topics_df[qid,query], qrels_df[qid,docno,label])
     """
-    corpus, queries, qrels = GenericDataLoader(str(BEIR_ROOT / name)).load(split=split)
+    corpus, queries, qrels = GenericDataLoader(str(ensure_downloaded(name))).load(split=split)
 
     corpus_df = pd.DataFrame([
         {"docno": str(docno), "text": f"{doc.get('title', '')} {doc.get('text', '')}".strip()}
