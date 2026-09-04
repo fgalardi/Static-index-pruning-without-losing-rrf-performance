@@ -40,7 +40,7 @@ RRF_K = 60
 
 class evaluator:
     def __init__(self, router=None, bm25=None, biencoder=None,
-                 neuralrouter=None, featurerouter=None):
+                 neuralrouter=None, featurerouter=None, promptrouter=None):
         """
         :param bm25/biencoder: retrievers for the collection under
             evaluation. Default to the MS MARCO indexes; the zero-shot BEIR
@@ -59,9 +59,9 @@ class evaluator:
 
         self.featurerouter = featurerouter or FeatureRouter()
 
-        # Cheap to construct: the 32B model is only loaded on first use
+        # Cheap to construct: the LLM is only loaded on first use
         # (see PromptBasedRouter.llm).
-        self.promptrouter = PromptBasedRouter()
+        self.promptrouter = promptrouter or PromptBasedRouter()
 
         # Not a real router: reads the ground-truth label to give the
         # upper bound of routing. See OracleRouter's docstring.
@@ -244,8 +244,11 @@ EVAL_SETS = {
              lambda: pt.get_dataset("irds:msmarco-passage/trec-dl-2020").get_qrels()),
 }
 
+# The confidence and prompt routers are opt-in: the first re-runs both
+# retrievers plus two Clarity computations per query, the second loads an
+# LLM. Neither is wanted on every run.
 DEFAULT_SYSTEMS = ["bm25", "biencoder", "rrf", "random",
-                   "neural_router", "feature_router", "confidence_router", "oracle"]
+                   "neural_router", "feature_router", "oracle"]
 
 # router name in _predict_routes -> system name in the ranking table
 ROUTERS = {"neural": "neural_router", "feature": "feature_router",
@@ -286,7 +289,16 @@ def main():
     parser.add_argument("--reference", default="feature_router",
                         help="system compared against all the others")
     parser.add_argument("--with-prompt-router", action="store_true",
-                        help="also evaluate the LLM router (loads Qwen3-32B on 2 GPUs)")
+                        help="also evaluate the LLM router (loads an LLM through vllm)")
+    parser.add_argument("--with-confidence-router", action="store_true",
+                        help="also evaluate the post-retrieval router (probes BOTH "
+                             "retrievers per query, so it is by far the slowest)")
+    parser.add_argument("--prompt-model", default="./Qwen3-32B-AWQ",
+                        help="LLM for the prompt router. The task is a short binary "
+                             "classification, so a 8-14B AWQ build fits one 24GB card "
+                             "comfortably and is plenty")
+    parser.add_argument("--prompt-tp", type=int, default=2,
+                        help="tensor_parallel_size, i.e. how many GPUs the LLM spans")
     parser.add_argument("--alpha", type=float, default=0.05)
     # These must name variants that were actually trained: the artifact file
     # is keyed by the combination.
@@ -302,7 +314,10 @@ def main():
     print(f"{tag}: {len(topics)} topics, {len(qrels)} judgements\n")
 
     systems = list(DEFAULT_SYSTEMS)
-    routers = ["neural", "feature", "confidence"]
+    routers = ["neural", "feature"]
+    if args.with_confidence_router:
+        systems.append("confidence_router")
+        routers.append("confidence")
     if args.with_prompt_router:
         systems.append("prompt_router")
         routers.append("prompt")
@@ -310,7 +325,9 @@ def main():
     ev = evaluator(
         neuralrouter=NeuralRouter(encoder=args.neural_encoder, head=args.neural_head,
                                   target=args.neural_target),
-        featurerouter=FeatureRouter(args.feature_model, target=args.feature_target))
+        featurerouter=FeatureRouter(args.feature_model, target=args.feature_target),
+        promptrouter=PromptBasedRouter(model_path=args.prompt_model,
+                                       tensor_parallel_size=args.prompt_tp))
 
     # Run files are per set combination: reusing dl19's runs for a pooled
     # dl19+dl20 evaluation would silently drop half the topics.
