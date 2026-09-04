@@ -9,10 +9,9 @@ import pandas as pd
 import pyterrier as pt
 from sentence_transformers import SentenceTransformer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import classification_report, confusion_matrix
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from data.feature_groups import ID2LABEL, TARGET_MODES, build_target, encode_labels
+from data.feature_groups import ID2LABEL, TARGET_MODES, build_target
 # Defined in its own module so pickle records it as routing.heads.TorchMLPHead
 # instead of __main__.TorchMLPHead, which only this script could reload.
 from routing.heads import TorchMLPHead
@@ -111,7 +110,15 @@ class NeuralRouter:
             return LogisticRegression(max_iter=1000)
         return TorchMLPHead(target=self.target)
 
-    def train(self, train_df, eval_df=None, cache_path=None):
+    def train(self, train_df, cache_path=None):
+        """
+        Fits the head and saves it. Deliberately reports nothing: the two
+        routers were previously scored on different sets here (this one on
+        dev, the feature router on a held-out slice of the training pool),
+        which made their numbers look comparable when they were not. All
+        evaluation now goes through evaluation/evaluator.py, where every
+        system is measured on the same queries.
+        """
         X = self.embed(train_df["query"], cache_path)
         y = build_target(train_df, self.target)
 
@@ -119,14 +126,6 @@ class NeuralRouter:
         Path(self.model_dir).parent.mkdir(parents=True, exist_ok=True)
         joblib.dump(self.head, self.model_dir)
         print(f"head saved to {self.model_dir}")
-
-        if eval_df is not None:
-            y_pred = self.classifier().predict(self.embed(eval_df["query"]))
-            y_true = encode_labels(eval_df["label"])
-            print(confusion_matrix(y_true, y_pred))
-            # macro avg is the honest number on an imbalanced set: accuracy
-            # stays high even if one class is never predicted.
-            print(classification_report(y_true, y_pred, target_names=["bm25", "semantic"]))
         return self.head
 
     def classifier(self):
@@ -163,14 +162,13 @@ def main():
     args = parser.parse_args()
 
     train_df = pd.read_parquet("./labeled_queries.parquet")
-    eval_df = pd.read_parquet("./labeled_queries_dev.parquet")
 
     router = NeuralRouter(encoder=args.encoder, head=args.head, target=args.target)
     # Encoding is the only real cost, and the cache key depends on the
     # encoder alone: embeddings don't change when the head does, so trying
     # both heads re-encodes nothing.
     cache = None if args.no_cache else str(EMBEDDINGS_DIR / f"query_emb_{args.encoder}_train.npy")
-    router.train(train_df, eval_df, cache_path=cache)
+    router.train(train_df, cache_path=cache)
 
 
 if __name__ == "__main__":

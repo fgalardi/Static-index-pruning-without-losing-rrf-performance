@@ -1,16 +1,21 @@
+import argparse
+import pandas as pd
 import pyterrier as pt
 import pyterrier_alpha as pta
 import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from routing.feature_router import FeatureRouter
-from routing.neural_routing import NeuralRouter
+from routing.feature_router import MODEL_TYPES, FeatureRouter
+from routing.neural_routing import EMBEDDERS, HEADS, NeuralRouter
 from routing.prompt_based_router import PromptBasedRouter
 from routing.oracle_router import OracleRouter
 from routing.confidence_router import ConfidenceRouter
 from retrieval.biencoder_retriever import BiEncoderRetriever
 from retrieval.bm25_retriever import BM25Retriever
-from data.feature_groups import LABEL2ID, NON_FEATURE_COLUMNS, encode_labels
+from data.dataset_loader import load_msmarco_qrels
+from data.feature_groups import (LABEL2ID, NON_FEATURE_COLUMNS, TARGET_MODES,
+                                 encode_labels)
+from data.label_generator import MSMARCO_DIR
 import random
 from scipy.stats import shapiro, ttest_rel, wilcoxon
 from sklearn.metrics import f1_score, accuracy_score
@@ -19,7 +24,7 @@ import time
 # Same cutoff used by data/label_generator.py to build the labels
 # (top-10 + nDCG@10), so evaluation matches the conditions the ground
 # truth was defined under.
-NUM_RESULTS = 10
+NUM_RESULTS = 100
 
 # Candidate-pool depth retrieved by each arm *before* RRF merges them; the
 # fused list is then cut back to NUM_RESULTS. Kept equal to NUM_RESULTS for
@@ -150,7 +155,7 @@ class evaluator:
             # is NUM_RESULTS deep, recip_rank over the run is MRR@NUM_RESULTS.
             # Same reasoning for map: a @100 cutoff on a 10-document run
             # would just be map@10 under a misleading name.
-            eval_metrics=["ndcg_cut_10", "recip_rank", "map_cut_10"],
+            eval_metrics=["ndcg_cut_10", "recip_rank", "map_cut_100"],
             names=names,
             perquery=True,
             save_dir=save_dir,
@@ -166,14 +171,29 @@ class evaluator:
         return pivot
 
     def statistical_test(self, pivot, metric, retriever1, retriever2, alpha=0.05):
-        diff = pivot[metric][retriever1] - pivot[metric][retriever2]
+        """
+        Paired test on the per-query values: the same queries scored by both
+        systems, so a paired test is the right family. Normality of the
+        DIFFERENCES decides between the t-test and Wilcoxon.
 
-        stat, p = shapiro(diff)
+        :return: (test_name, statistic, p_value, mean_difference)
+        """
+        a = pivot[metric][retriever1]
+        b = pivot[metric][retriever2]
+        diff = (a - b).dropna()
 
-        if p > alpha:
-            return ttest_rel(pivot[metric][retriever1], pivot[metric][retriever2])
+        # Two degenerate cases both tests choke on.
+        if len(diff) < 3 or (diff == 0).all():
+            return ("none", float("nan"), 1.0, float(diff.mean()) if len(diff) else 0.0)
+
+        _, p_normal = shapiro(diff)
+        if p_normal > alpha:
+            stat, p = ttest_rel(a, b)
+            name = "t-test"
         else:
-            return wilcoxon(pivot[metric][retriever1], pivot[metric][retriever2])
+            stat, p = wilcoxon(a, b)
+            name = "wilcoxon"
+        return (name, float(stat), float(p), float(diff.mean()))
 
     def _predict_routes(self, queries_df, router):
         """Router predictions as 0/1 ints, whichever router is asked for."""
@@ -185,17 +205,184 @@ class evaluator:
             return [LABEL2ID[l] for l in self.promptrouter.route_batch(queries_df["query"].tolist())]
         if router == "confidence":
             return [LABEL2ID[l] for l in self.confidencerouter.route_batch(queries_df)]
-        return self.featurerouter.classifier().predict(self._router_features(queries_df))
+        return self.featurerouter.predict_from_features(self._router_features(queries_df))
 
     def classification_metrics(self, test_queries_df, router):
         # label_generator.py writes labels as strings; the routers produce
         # 0/1, so encode the ground truth to match.
         y_true = encode_labels(test_queries_df["label"])
         y_pred = self._predict_routes(test_queries_df, router)
-        return f1_score(y_true, y_pred), accuracy_score(y_true, y_pred)
+        return (f1_score(y_true, y_pred, average="macro"),
+                f1_score(y_true, y_pred),
+                accuracy_score(y_true, y_pred))
 
-    def time(self, queries_df, router):
+    def time(self, queries_df, router, warmup=True):
+        """Seconds per query for the routing decision alone (no retrieval),
+        except for the confidence router, whose decision *is* a retrieval."""
+        if warmup:
+            # First call pays model loading; measuring it would report
+            # startup cost rather than throughput.
+            self._predict_routes(queries_df.head(min(8, len(queries_df))), router)
         start_time = time.time()
         self._predict_routes(queries_df, router)
         end_time = time.time()
-        return (end_time - start_time)/len(queries_df)
+        return (end_time - start_time) / len(queries_df)
+
+
+# --------------------------------------------------------------------------
+# Driver
+# --------------------------------------------------------------------------
+
+# Evaluation sets. dl19 + dl20 are the two TREC Deep Learning tracks built
+# on MS MARCO passage v1: same corpus, same NIST deep-pooled graded
+# judgements. There is no dl21+ here -- TREC DL moved to MS MARCO v2 from
+# 2021, a collection this index doesn't cover.
+EVAL_SETS = {
+    "dl19": ("./features_dl19.parquet",
+             lambda: load_msmarco_qrels(MSMARCO_DIR / "2019qrels-pass.txt", sep=r"\s+")),
+    "dl20": ("./features_dl20.parquet",
+             lambda: pt.get_dataset("irds:msmarco-passage/trec-dl-2020").get_qrels()),
+}
+
+DEFAULT_SYSTEMS = ["bm25", "biencoder", "rrf", "random",
+                   "neural_router", "feature_router", "confidence_router", "oracle"]
+
+# router name in _predict_routes -> system name in the ranking table
+ROUTERS = {"neural": "neural_router", "feature": "feature_router",
+           "confidence": "confidence_router", "prompt": "prompt_router"}
+
+
+def holm(pvalues):
+    """
+    Holm-Bonferroni adjusted p-values. Controls the family-wise error rate
+    like Bonferroni but is uniformly more powerful, so there is no reason to
+    prefer plain Bonferroni -- which matters here, where the evaluation sets
+    are only a few dozen topics.
+    """
+    order = sorted(range(len(pvalues)), key=lambda i: pvalues[i])
+    n, adjusted, running = len(pvalues), [0.0] * len(pvalues), 0.0
+    for rank, i in enumerate(order):
+        running = max(running, (n - rank) * pvalues[i])
+        adjusted[i] = min(1.0, running)
+    return adjusted
+
+
+def load_eval_sets(names):
+    topics = pd.concat([pd.read_parquet(EVAL_SETS[n][0]) for n in names], ignore_index=True)
+    qrels = pd.concat([EVAL_SETS[n][1]() for n in names], ignore_index=True)
+    # Pooling only works if the query ids are disjoint, otherwise
+    # pt.Experiment would mix judgements between the sets.
+    if topics["qid"].duplicated().any():
+        raise ValueError("duplicate qids across the selected evaluation sets")
+    return topics, qrels
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Evaluate every routing configuration: ranking metrics, "
+                    "significance tests, routing accuracy and latency.")
+    parser.add_argument("--sets", nargs="+", default=["dl19", "dl20"], choices=list(EVAL_SETS),
+                        help="evaluation set(s); several are pooled")
+    parser.add_argument("--reference", default="feature_router",
+                        help="system compared against all the others")
+    parser.add_argument("--with-prompt-router", action="store_true",
+                        help="also evaluate the LLM router (loads Qwen3-32B on 2 GPUs)")
+    parser.add_argument("--alpha", type=float, default=0.05)
+    # These must name variants that were actually trained: the artifact file
+    # is keyed by the combination.
+    parser.add_argument("--neural-encoder", default="minilm", choices=list(EMBEDDERS))
+    parser.add_argument("--neural-head", default="logreg", choices=HEADS)
+    parser.add_argument("--neural-target", default="hard", choices=TARGET_MODES)
+    parser.add_argument("--feature-model", default="xgboost", choices=MODEL_TYPES)
+    parser.add_argument("--feature-target", default="hard", choices=TARGET_MODES)
+    args = parser.parse_args()
+
+    tag = "_".join(args.sets)
+    topics, qrels = load_eval_sets(args.sets)
+    print(f"{tag}: {len(topics)} topics, {len(qrels)} judgements\n")
+
+    systems = list(DEFAULT_SYSTEMS)
+    routers = ["neural", "feature", "confidence"]
+    if args.with_prompt_router:
+        systems.append("prompt_router")
+        routers.append("prompt")
+
+    ev = evaluator(
+        neuralrouter=NeuralRouter(encoder=args.neural_encoder, head=args.neural_head,
+                                  target=args.neural_target),
+        featurerouter=FeatureRouter(args.feature_model, target=args.feature_target))
+
+    # Run files are per set combination: reusing dl19's runs for a pooled
+    # dl19+dl20 evaluation would silently drop half the topics.
+    pivot = ev.evaluate_rankings(topics, qrels,
+                                 save_dir=f"./runs/{tag}",
+                                 metrics_path=f"./results_{tag}_per_query.csv",
+                                 only=systems)
+    # A system that returns nothing for a query scores 0 there, not NaN --
+    # otherwise the paired tests would silently drop those queries.
+    pivot = pivot.fillna(0.0)
+    metrics = list(dict.fromkeys(pivot.columns.get_level_values("measure")))
+
+    # ---- 1. ranking effectiveness -------------------------------------
+    print("=" * 70)
+    print("RANKING EFFECTIVENESS")
+    means = pivot.mean()
+    for metric in metrics:
+        print(f"\n--- {metric} ---")
+        print(means[metric].sort_values(ascending=False).to_string())
+
+    # ---- 2. significance vs the reference system ----------------------
+    # One family of k-1 comparisons rather than all pairs, Holm-corrected.
+    # The oracle is excluded on purpose: it reads the ground truth, so it is
+    # an upper bound rather than a competing method, and testing against it
+    # answers a question that is settled by construction.
+    others = [s for s in systems if s not in (args.reference, "oracle")]
+    print("\n" + "=" * 70)
+    print(f"SIGNIFICANCE: {args.reference} vs the others (Holm-corrected, alpha={args.alpha})")
+    for metric in metrics:
+        rows = [(o,) + ev.statistical_test(pivot, metric, args.reference, o, args.alpha)
+                for o in others]
+        adjusted = holm([r[3] for r in rows])
+        print(f"\n--- {metric} ---")
+        print(f"{'vs':<20}{'delta':>10}{'test':>10}{'p':>12}{'p(Holm)':>12}   sig")
+        for (other, test, _stat, p, delta), p_adj in zip(rows, adjusted):
+            flag = "*" if p_adj < args.alpha else ""
+            print(f"{other:<20}{delta:>+10.4f}{test:>10}{p:>12.4g}{p_adj:>12.4g}   {flag}")
+
+    # ---- 3. distance from the oracle ----------------------------------
+    # Descriptive, not a test: how much was on the table, and how much of it
+    # each router actually took.
+    if "oracle" in systems:
+        print("\n" + "=" * 70)
+        print("HEADROOM (oracle is an upper bound, not a competitor)")
+        for metric in metrics:
+            m = means[metric]
+            best_single = m[["bm25", "biencoder"]].max()
+            headroom = m["oracle"] - best_single
+            print(f"\n--- {metric} ---  best single system {best_single:.4f}, "
+                  f"oracle {m['oracle']:.4f}, headroom {headroom:+.4f}")
+            if headroom > 0:
+                for s in systems:
+                    if s in ("oracle", "bm25", "biencoder"):
+                        continue
+                    print(f"  {s:<20}{m[s] - best_single:>+9.4f}"
+                          f"   {(m[s] - best_single) / headroom:>7.1%} of headroom")
+
+    # ---- 4. routing accuracy and latency ------------------------------
+    print("\n" + "=" * 70)
+    print("ROUTING DECISION: accuracy and latency, on the same queries")
+    print(f"{'router':<14}{'macro-F1':>10}{'F1(sem)':>10}{'accuracy':>10}{'ms/query':>12}")
+    for r in routers:
+        try:
+            macro_f1, f1, acc = ev.classification_metrics(topics, r)
+            ms = ev.time(topics, r) * 1000
+            print(f"{ROUTERS[r]:<14}{macro_f1:>10.3f}{f1:>10.3f}{acc:>10.3f}{ms:>12.3f}")
+        except Exception as e:
+            print(f"{ROUTERS[r]:<14}  failed: {e}")
+
+    means.rename("value").reset_index().to_csv(f"./results_{tag}_summary.csv", index=False)
+    print(f"\nwrote ./results_{tag}_summary.csv and ./results_{tag}_per_query.csv")
+
+
+if __name__ == "__main__":
+    main()

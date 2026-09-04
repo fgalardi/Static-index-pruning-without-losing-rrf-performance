@@ -7,8 +7,6 @@ import joblib
 import numpy as np
 import pandas as pd
 import pyterrier as pt
-from sklearn.metrics import classification_report, confusion_matrix
-from sklearn.model_selection import train_test_split
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.feature_groups import (ID2LABEL, NON_FEATURE_COLUMNS, TARGET_MODES,
@@ -133,32 +131,22 @@ def main():
                              "nDCG gap (not available for --model logreg)")
     args = parser.parse_args()
 
+    # Fits on the whole feature set and reports nothing: evaluation belongs
+    # to evaluation/evaluator.py, where every system is scored on the same
+    # queries. The previous held-out split here was drawn from the training
+    # pool, while the neural router reported on dev -- two different sets,
+    # whose numbers looked comparable but weren't.
     features_df = pd.read_parquet("./features.parquet")
 
     X = features_df[feature_columns(features_df)]
     y = build_target(features_df, args.target)
-    # Reporting always uses the hard classes, so the numbers stay
-    # comparable across target modes.
     y_hard = encode_labels(features_df["label"])
-
-    # Same split settings as evaluation/ablation.py (test_size=0.2,
-    # random_state=42, stratified on the hard classes), so the numbers
-    # printed below are directly comparable with the ablation baseline.
-    X_train, X_test, y_train, _, _, y_hard_test = train_test_split(
-        X, y, y_hard, test_size=0.2, random_state=42, stratify=y_hard)
-
     print(f"train: {(y_hard == 0).sum()} bm25 / {(y_hard == 1).sum()} semantic "
           f"(target={args.target})")
 
     router = FeatureRouter(args.model, target=args.target, random_state=42)
-    router.train(X_train, y_train)
+    router.train(X, y)
     print(f"model saved to {router.model_path}")
-
-    y_pred = router.predict_from_features(X_test)
-    print(confusion_matrix(y_hard_test, y_pred))
-    # macro avg here is the honest number to watch on an imbalanced set
-    # -- accuracy alone can look fine while one class is never predicted.
-    print(classification_report(y_hard_test, y_pred, target_names=["bm25", "semantic"]))
 
 
 if __name__ == "__main__":
