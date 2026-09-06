@@ -129,13 +129,6 @@ def main():
     parser.add_argument("--target", default="hard", choices=TARGET_MODES,
                         help="hard = 0/1 class from the label; soft = sigmoid of the "
                              "nDCG gap (not available for --model logreg)")
-    parser.add_argument("--features", default="./features.parquet",
-                        help="features parquet to fit on. Point it at the silver-qrels "
-                             "or dev-split file to train a variant.")
-    parser.add_argument("--tag", default="",
-                        help="suffix for the saved model, so a variant does NOT overwrite "
-                             "the baseline artifact (e.g. --tag silver). Pass the same "
-                             "tag to experiments/run_trec_dl.py to evaluate it.")
     args = parser.parse_args()
 
     # Fits on the whole feature set and reports nothing: evaluation belongs
@@ -143,8 +136,7 @@ def main():
     # queries. The previous held-out split here was drawn from the training
     # pool, while the neural router reported on dev -- two different sets,
     # whose numbers looked comparable but weren't.
-    features_df = pd.read_parquet(args.features)
-    print(f"train: {len(features_df)} queries from {args.features}")
+    features_df = pd.read_parquet("./features.parquet")
 
     X = features_df[feature_columns(features_df)]
     y = build_target(features_df, args.target)
@@ -152,10 +144,7 @@ def main():
     print(f"train: {(y_hard == 0).sum()} bm25 / {(y_hard == 1).sum()} semantic "
           f"(target={args.target})")
 
-    suffix = f"_{args.tag}" if args.tag else ""
-    model_path = MODELS_DIR / f"feature_router_{args.model}_{args.target}{suffix}.joblib"
-    router = FeatureRouter(args.model, target=args.target, model_path=model_path,
-                           random_state=42)
+    router = FeatureRouter(args.model, target=args.target, random_state=42)
     router.train(X, y)
     print(f"model saved to {router.model_path}")
 

@@ -159,32 +159,15 @@ def main():
                              "routing it wrong would cost (needs --head mlp)")
     parser.add_argument("--no-cache", action="store_true",
                         help="re-encode the queries instead of reusing the cached embeddings")
-    parser.add_argument("--train", default="./labeled_queries.parquet",
-                        help="labelled queries to fit on. Point it at the silver-qrels "
-                             "or dev-split file to train a variant.")
-    parser.add_argument("--tag", default="",
-                        help="suffix for the saved head, so a variant does NOT overwrite "
-                             "the baseline artifact (e.g. --tag silver). Pass the same "
-                             "tag to experiments/run_trec_dl.py to evaluate it.")
     args = parser.parse_args()
 
-    train_df = pd.read_parquet(args.train)
-    print(f"train: {len(train_df)} queries from {args.train}")
+    train_df = pd.read_parquet("./labeled_queries.parquet")
 
-    suffix = f"_{args.tag}" if args.tag else ""
-    model_dir = HEADS_DIR / f"routing_head_{args.encoder}_{args.head}_{args.target}{suffix}.joblib"
-    router = NeuralRouter(encoder=args.encoder, head=args.head, target=args.target,
-                          model_dir=model_dir)
+    router = NeuralRouter(encoder=args.encoder, head=args.head, target=args.target)
     # Encoding is the only real cost, and the cache key depends on the
     # encoder alone: embeddings don't change when the head does, so trying
     # both heads re-encodes nothing.
-    # La cache DEVE dipendere dal file di training: e' un array posizionale,
-    # e riusare quella di un altro set di query accoppierebbe silenziosamente
-    # gli embedding sbagliati alle label. Il nome storico ("_train") resta per
-    # il file di default, cosi' la cache esistente e quella che si aspetta
-    # evaluation/diagnostics.py continuano a valere.
-    stem = "train" if args.train == "./labeled_queries.parquet" else Path(args.train).stem
-    cache = None if args.no_cache else str(EMBEDDINGS_DIR / f"query_emb_{args.encoder}_{stem}.npy")
+    cache = None if args.no_cache else str(EMBEDDINGS_DIR / f"query_emb_{args.encoder}_train.npy")
     router.train(train_df, cache_path=cache)
 
 

@@ -26,9 +26,3 @@ results/
 runs/
 labeled_queries_dl19.parquet
 features.parquet
-
-# cache ir_datasets (IR_DATASETS_HOME nel .env punta qui): con la
-# collezione MS MARCO v2 richiesta da judge_calibration.py sono decine di GB
-data/ir_datasets/
-# label rigenerate con i silver qrels
-*_silver.parquet
