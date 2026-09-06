@@ -135,7 +135,7 @@ def build_pool(queries_df, bm25=None, biencoder=None, k=POOL_K):
 # ---------------------------------------------------------------------------
 
 def attach_text(pool, queries_df, collection_path=MSMARCO_COLLECTION,
-                chunksize=500_000):
+                chunksize=500_000, strict=True):
     """
     Aggancia il testo dei passaggi e la query ORIGINALE.
 
@@ -177,6 +177,12 @@ def attach_text(pool, queries_df, collection_path=MSMARCO_COLLECTION,
     # docno o qid hanno dtype diversi sui due lati) produce NaN che il
     # cross-encoder trasforma in punteggi arbitrari, senza sollevare nulla.
     n_no_text, n_no_query = int(out["text"].isna().sum()), int(out["query"].isna().sum())
+    if not strict and n_no_text and not n_no_query:
+        # I qrel poolati possono citare docno che la collezione locale non
+        # contiene; scartarli e' corretto. Un pool costruito dai nostri
+        # stessi run invece non puo' averne, e li' strict resta True.
+        print(f"  ATTENZIONE: {n_no_text} documenti giudicati senza testo, scartati")
+        return out[out["text"].notna()].reset_index(drop=True)
     if n_no_text or n_no_query:
         raise ValueError(
             f"{n_no_text} docno senza testo e {n_no_query} qid senza query dopo il "

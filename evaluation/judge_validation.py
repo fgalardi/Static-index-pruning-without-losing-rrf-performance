@@ -55,7 +55,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from data.judge_calibration import DL_V2, load_judged_pairs
+from data.judge_calibration import SOURCES, load_judged_pairs
 from data.silver_qrels import (DEFAULT_JUDGE, N_GRADES, SILVER_DIR, Judge,
                                build_silver_qrels, load_edges, natural_threshold)
 
@@ -80,15 +80,15 @@ def section(title):
 # controllo 1: documento
 # ---------------------------------------------------------------------------
 
-def validate_documents(year, judge, edges=None, max_per_query=None):
+def validate_documents(source, judge, edges=None, max_per_query=None):
     from scipy.stats import spearmanr
     from sklearn.metrics import cohen_kappa_score, f1_score, precision_score, recall_score
 
-    pairs = load_judged_pairs(year, max_per_query=max_per_query)
+    pairs = load_judged_pairs(source, max_per_query=max_per_query)
     pairs["ce_score"] = judge.score(pairs["query"], pairs["text"])
     nist = np.clip(pairs["nist_label"].to_numpy(), 0, N_GRADES - 1)
 
-    section(f"CONTROLLO 1 - documento, DL'{year} held-out ({len(pairs)} coppie)")
+    section(f"CONTROLLO 1 - documento, {source} held-out ({len(pairs)} coppie)")
 
     # --- senza soglie: la qualita' del giudice in se' -----------------
     rho = _corr(spearmanr(pairs["ce_score"], nist))
@@ -200,8 +200,9 @@ def validate_routing_labels(judge, edges=None, mode="binary", splits=("dl19", "d
 
 def main():
     p = argparse.ArgumentParser(description="Valida il giudice sintetico")
-    p.add_argument("--held-out", type=int, default=2022, choices=sorted(DL_V2),
-                   help="annata DL v2 NON usata per calibrare")
+    p.add_argument("--held-out", default="2022", choices=SOURCES,
+                   help="set NON usato per calibrare (dl19/dl20 girano sulla "
+                        "collezione v1 locale, senza download)")
     p.add_argument("--edges", default=str(SILVER_DIR / "grade_edges.json"))
     p.add_argument("--judge", default=DEFAULT_JUDGE)
     p.add_argument("--max-per-query", type=int, default=None)

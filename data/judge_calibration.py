@@ -51,8 +51,8 @@ import numpy as np
 import pandas as pd
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from data.silver_qrels import (DEFAULT_JUDGE, N_GRADES, SILVER_DIR, Judge,
-                               fit_edges)
+from data.silver_qrels import (DEFAULT_JUDGE, MSMARCO_COLLECTION, N_GRADES,
+                               SILVER_DIR, Judge, attach_text, fit_edges)
 
 # Annate TREC DL su MS MARCO v2. Tutte con giudizi NIST profondi e graduati
 # 0..3, prodotti con le stesse linee guida di DL'19/'20.
@@ -64,8 +64,64 @@ DL_V2 = {
 
 CORPUS_V2 = "msmarco-passage-v2"
 
+# Annate TREC DL su MS MARCO v1, cioe' la collezione che hai gia' su disco:
+# nessun download. Sono pero' anche il set di valutazione di evaluator.py,
+# quindi calibrare qui REINTRODUCE il canale di leakage che calibrare su v2
+# eliminava. Se le usi, vedi la nota in fondo a questo docstring.
+DL_V1 = ("dl19", "dl20")
 
-def load_judged_pairs(year, max_per_query=None, seed=42):
+SOURCES = DL_V1 + tuple(str(y) for y in DL_V2)
+
+
+def load_dl_v1(name):
+    """Topic e qrel NIST di DL'19/'20, come li carica label_generator."""
+    import pyterrier as pt
+    from data.dataset_loader import load_msmarco_queries, load_msmarco_qrels
+    from data.label_generator import IRDS_SPLITS, MSMARCO_DIR, SPLITS
+
+    if name in SPLITS:
+        queries_file, qrels_file, sep, _ = SPLITS[name]
+        topics = load_msmarco_queries(MSMARCO_DIR / queries_file)
+        qrels = load_msmarco_qrels(MSMARCO_DIR / qrels_file, sep=sep)
+    else:
+        ds = pt.get_dataset(IRDS_SPLITS[name][0])
+        topics, qrels = ds.get_topics(), ds.get_qrels()
+    topics = topics[topics["qid"].isin(set(qrels["qid"].unique()))]
+    return topics, qrels
+
+
+def load_judged_pairs_v1(name, collection_path=MSMARCO_COLLECTION,
+                         max_per_query=None, seed=42):
+    """
+    Triple (query, passaggio, grado NIST) di DL'19/'20. Nessun retrieval e
+    nessun download: i documenti sono quelli gia' poolati dal NIST, e il
+    testo si risolve in streaming da collection.tsv.
+    """
+    topics, qrels = load_dl_v1(name)
+    pairs = (qrels[["qid", "docno", "label"]]
+             .rename(columns={"label": "nist_label"})
+             .astype({"nist_label": int}))
+    print(f"{name}: {pairs['qid'].nunique()} topic, {len(pairs)} giudizi "
+          f"({len(pairs) / max(pairs['qid'].nunique(), 1):.0f} per topic)")
+
+    if max_per_query:
+        pairs = (pairs.groupby("qid", group_keys=False)
+                      .apply(lambda g: g.sample(min(len(g), max_per_query),
+                                                random_state=seed)))
+        print(f"  sottocampionati a {len(pairs)} giudizi")
+
+    return attach_text(pairs, topics, collection_path, strict=False)
+
+
+def load_judged_pairs(source, max_per_query=None, seed=42):
+    """Dispatcher: 'dl19'/'dl20' -> collezione v1 locale; 2021/2022/2023 ->
+    MS MARCO v2 via ir_datasets (richiede il download)."""
+    if str(source) in DL_V1:
+        return load_judged_pairs_v1(str(source), max_per_query=max_per_query, seed=seed)
+    return load_judged_pairs_v2(int(source), max_per_query=max_per_query, seed=seed)
+
+
+def load_judged_pairs_v2(year, max_per_query=None, seed=42):
     """
     Tutte le triple (query, passaggio, grado NIST) di un'annata DL v2.
 
@@ -109,9 +165,9 @@ def load_judged_pairs(year, max_per_query=None, seed=42):
     return qrels.reset_index(drop=True)
 
 
-def calibrate(year, judge=None, max_per_query=None, n_grades=N_GRADES):
+def calibrate(source, judge=None, max_per_query=None, n_grades=N_GRADES):
     """Restituisce (edges, dataframe dei giudizi con la colonna ce_score)."""
-    pairs = load_judged_pairs(year, max_per_query=max_per_query)
+    pairs = load_judged_pairs(source, max_per_query=max_per_query)
     judge = judge or Judge()
     pairs["ce_score"] = judge.score(pairs["query"], pairs["text"])
 
@@ -128,9 +184,12 @@ def calibrate(year, judge=None, max_per_query=None, n_grades=N_GRADES):
 def main():
     p = argparse.ArgumentParser(
         description="Stima le soglie score->grado su una annata TREC DL v2")
-    p.add_argument("--fit", type=int, default=2021, choices=sorted(DL_V2),
-                   help="annata su cui calibrare. Lascia l'altra come "
-                        "held-out per evaluation/judge_validation.py")
+    p.add_argument("--fit", default="2021", choices=SOURCES,
+                   help="set su cui calibrare. dl19/dl20 usano la collezione v1 "
+                        "locale (nessun download) ma sono il set di valutazione, "
+                        "quindi reintroducono leakage; 2021/2022/2023 sono puliti "
+                        "ma richiedono il download di MS MARCO v2. Lascia sempre "
+                        "un set held-out per judge_validation.py")
     p.add_argument("--judge", default=DEFAULT_JUDGE)
     p.add_argument("--max-per-query", type=int, default=None,
                    help="sottocampiona i giudizi per topic (utile su DL'22/'23)")
@@ -147,7 +206,7 @@ def main():
         json.dump({
             "edges": [float(e) for e in edges],
             "judge": args.judge,
-            "fitted_on": DL_V2[args.fit],
+            "fitted_on": DL_V2.get(int(args.fit)) if args.fit.isdigit() else args.fit,
             "n_pairs": int(len(pairs)),
             "n_topics": int(pairs["qid"].nunique()),
             # Riportare queste due distribuzioni in tesi: sono la prova che
