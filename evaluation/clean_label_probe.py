@@ -53,6 +53,10 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.feature_groups import encode_labels, feature_columns
 
 CLEAN_FEATURES = ["./features_dl19.parquet", "./features_dl20.parquet"]
+# Le feature non portano ndcg_bm25/ndcg_semantic se sono state estratte
+# prima che label_generator iniziasse a scriverli. Si riprendono da qui su
+# qid: sono gli stessi topic e gli stessi qrel NIST.
+CLEAN_LABELS = ["./labeled_queries_dl19.parquet", "./labeled_queries_dl20.parquet"]
 SEED = 42
 N_SPLITS, N_REPEATS = 5, 10
 
@@ -65,8 +69,13 @@ def build_model(kind):
     """
     if kind == "xgboost":
         import xgboost as xgb
+        # n_jobs=1 di proposito: con ~70 righe per fold il costo di
+        # sincronizzare i thread supera di molto quello di costruire gli
+        # alberi, e su una macchina con molti core il default -1 rende
+        # questo script dieci volte piu' lento del necessario.
         return xgb.XGBClassifier(max_depth=2, n_estimators=50, learning_rate=0.1,
-                                 reg_lambda=5.0, random_state=SEED, verbosity=0)
+                                 reg_lambda=5.0, random_state=SEED, verbosity=0,
+                                 n_jobs=1)
     from sklearn.impute import SimpleImputer
     from sklearn.linear_model import LogisticRegression
     from sklearn.pipeline import make_pipeline
@@ -108,7 +117,12 @@ def cross_validate(X, y, kind, shuffle_labels=False, gap=None):
                      f1_score(y[te], pred, average="macro"), auc, ndcg))
 
         if (i + 1) % N_SPLITS == 0:            # fine di una ripetizione
-            rows.append(np.nanmean(np.array(fold, dtype=float), axis=0))
+            block = np.array(fold, dtype=float)
+            # nanmean su una colonna interamente NaN (l'nDCG quando manca)
+            # emette RuntimeWarning e restituisce NaN: lo stesso risultato,
+            # senza il rumore a schermo.
+            rows.append(np.array([np.nanmean(block[:, j]) if not np.all(np.isnan(block[:, j]))
+                                  else np.nan for j in range(block.shape[1])]))
             fold = []
     return np.array(rows)
 
@@ -124,7 +138,18 @@ def main():
     X = df[cols].to_numpy(dtype=float)
     y = encode_labels(df["label"]).to_numpy()
 
+
     has_ndcg = {"ndcg_bm25", "ndcg_semantic"} <= set(df.columns)
+    if not has_ndcg and all(os.path.exists(f) for f in CLEAN_LABELS):
+        lab = pd.concat([pd.read_parquet(f) for f in CLEAN_LABELS], ignore_index=True)
+        if {"ndcg_bm25", "ndcg_semantic"} <= set(lab.columns):
+            before = len(df)
+            df = df.merge(lab[["qid", "ndcg_bm25", "ndcg_semantic"]], on="qid", how="inner")
+            has_ndcg = True
+            print(f"nDCG per-query recuperati da labeled_queries_dl19/dl20 "
+                  f"({len(df)}/{before} topic agganciati)")
+            X = df[cols].to_numpy(dtype=float)
+            y = encode_labels(df["label"]).to_numpy()
     gap = df[["ndcg_bm25", "ndcg_semantic"]] if has_ndcg else None
 
     prior = float((y == 1).mean())
