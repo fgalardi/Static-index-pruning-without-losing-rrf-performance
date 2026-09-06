@@ -128,10 +128,10 @@ def diagnose_feature_router(args, test_df):
     # held-out accuracy is what "no signal whatsoever" scores here, and any
     # real model has to beat it by more than the gap between the two.
     rng = np.random.default_rng(SEED)
-    shuffled = _build_model(args.feature_model, "hard", random_state=SEED).fit(
+    shuffled = _build_model(args.feature_model, random_state=SEED).fit(
         X_tr, rng.permutation(y_tr))
 
-    saved = FeatureRouter(args.feature_model, target=args.feature_target)
+    saved = FeatureRouter(args.feature_model)
 
     print(f"\n{'':<26}{'accuracy':>10}{'lift':>10}{'macroF1':>10}{'F1(bm25)':>10}{'pred=sem':>12}")
     report("fit 80% -> same 80%", y_tr, fitted.predict(X_tr), prior_train)
@@ -174,8 +174,7 @@ def importances(model, cols, top=15):
 def diagnose_neural_router(args, test_df):
     section("NEURAL ROUTER")
 
-    router = NeuralRouter(encoder=args.neural_encoder, head=args.neural_head,
-                          target=args.neural_target)
+    router = NeuralRouter(encoder=args.neural_encoder, head=args.neural_head)
     head = router.classifier()
 
     train_df = pd.read_parquet(TRAIN_QUERIES)
@@ -270,10 +269,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--feature-model", default="xgboost", choices=MODEL_TYPES)
-    parser.add_argument("--feature-target", default="hard")
     parser.add_argument("--neural-encoder", default="minilm", choices=list(EMBEDDERS))
     parser.add_argument("--neural-head", default="mlp", choices=HEADS)
-    parser.add_argument("--neural-target", default="hard")
     parser.add_argument("--dev-sample", type=int, default=0,
                         help="subsample MS MARCO dev to this many queries (0 = all). "
                              "Only worth setting if encoding dev is slow.")
@@ -287,7 +284,7 @@ def main():
     predictions = {}
     if not args.skip_feature:
         diagnose_feature_router(args, test_df)
-        saved = FeatureRouter(args.feature_model, target=args.feature_target)
+        saved = FeatureRouter(args.feature_model)
         cols = feature_columns(pd.read_parquet(TRAIN_FEATURES))
         predictions["feature"] = saved.predict_from_features(test_df[cols])
     if not args.skip_neural:

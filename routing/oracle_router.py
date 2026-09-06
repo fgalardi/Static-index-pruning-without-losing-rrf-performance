@@ -14,18 +14,19 @@ class OracleRouter:
     therefore how much headroom the real routers still have.
 
     No retrieval is re-run here: data/label_generator.py already compares
-    nDCG@10 of both retrievers per query and stores the winner in the `label`
-    column, so the oracle decision is exactly that column.
+    both retrievers per query and stores the winner in the `label` column,
+    so the oracle decision is exactly that column.
 
     Two caveats worth stating when reporting results:
-      * label_generator uses `semantic > bm25 + epsilon` (epsilon=0.05), so
-        near-ties are given to BM25. This is a *cost-aware* oracle that
-        prefers the cheap retriever unless the dense one is clearly better,
-        not a pure argmax oracle (which would be epsilon=0).
+      * label_generator drops near-ties instead of labelling them, so the
+        oracle is only defined on the queries where one system won by more
+        than the margin. On the evaluation splits (dl19/dl20) that margin
+        is 0.05 nDCG@10; the training splits use a log-rank margin instead.
       * It is an upper bound only for the metric it was built from
-        (nDCG@10) and only among routers that pick one of the two systems.
-        It can lose to BM25 on map_cut_100, and it does NOT bound the RRF
-        fusion, which can produce rankings neither system generates alone.
+        (nDCG@10 on the evaluation splits) and only among routers that pick
+        one of the two systems. It can lose to BM25 on map_cut_100, and it
+        does NOT bound the RRF fusion, which can produce rankings neither
+        system generates alone.
     """
 
     LABEL_COLUMN = "label"

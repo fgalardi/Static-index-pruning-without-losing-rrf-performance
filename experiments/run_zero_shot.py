@@ -37,7 +37,6 @@ import pandas as pd
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.beir_collections import ZERO_SHOT_COLLECTIONS, Collection, load_beir_as_frames
 from data.feature_extractor import BM25Context, features
-from data.feature_groups import TARGET_MODES
 from evaluation.evaluator import evaluator
 from retrieval.biencoder_retriever import BiEncoderRetriever
 from retrieval.bm25_retriever import BM25Retriever
@@ -129,14 +128,11 @@ def main():
     # with FileNotFoundError only once the first collection is indexed.
     parser.add_argument("--neural-encoder", default="minilm", choices=list(EMBEDDERS))
     parser.add_argument("--neural-head", default="mlp", choices=HEADS)
-    parser.add_argument("--neural-target", default="hard", choices=TARGET_MODES)
     parser.add_argument("--feature-model", default="xgboost", choices=MODEL_TYPES)
-    parser.add_argument("--feature-target", default="hard", choices=TARGET_MODES)
     args = parser.parse_args()
 
-    neuralrouter = NeuralRouter(encoder=args.neural_encoder, head=args.neural_head,
-                                target=args.neural_target)
-    featurerouter = FeatureRouter(args.feature_model, target=args.feature_target)
+    neuralrouter = NeuralRouter(encoder=args.neural_encoder, head=args.neural_head)
+    featurerouter = FeatureRouter(args.feature_model)
     # Fail now, before spending half an hour on dense indexes, if the
     # requested artifacts don't exist.
     neuralrouter.classifier()

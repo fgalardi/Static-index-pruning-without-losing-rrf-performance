@@ -32,12 +32,7 @@ class TorchMLPHead:
 
     def __init__(self, hidden_dim=256, epochs=100, batch_size=1024, lr=1e-3,
                  dropout=0.1, val_fraction=0.1, patience=5,
-                 random_state=42, verbose=True, target="hard"):
-        # "hard": 2 logits + cross-entropy over classes.
-        # "soft": 1 logit + BCE against a continuous target in [0, 1].
-        # The external API is identical either way, so nothing downstream
-        # needs to know which one is in use.
-        self.target = target
+                 random_state=42, verbose=True):
         self.hidden_dim = hidden_dim
         self.epochs = epochs
         self.batch_size = batch_size
@@ -66,11 +61,11 @@ class TorchMLPHead:
         torch.manual_seed(self.random_state)
         rng = np.random.default_rng(self.random_state)
 
-        soft = self.target == "soft"
         X = np.asarray(X, dtype=np.float32)
-        y = np.asarray(y).astype(np.float32 if soft else np.int64)
-        # Classes are always {0, 1} = {bm25, semantic}; with soft targets
-        # they aren't present in y, so don't infer them from it.
+        y = np.asarray(y).astype(np.int64)
+        # Classes are always {0, 1} = {bm25, semantic}, stated rather than
+        # inferred from y so a batch holding one class only still produces
+        # a two-column predict_proba.
         self.classes_ = np.array([0, 1])
 
         # Held-out split for early stopping: with labels as noisy as these,
@@ -85,13 +80,10 @@ class TorchMLPHead:
         train_idx_t = torch.from_numpy(train_idx).to(device)
         val_idx_t = torch.from_numpy(val_idx).to(device)
 
-        self.model_ = self._build(X.shape[1], 1 if soft else 2).to(device)
+        self.model_ = self._build(X.shape[1], 2).to(device)
         optimizer = torch.optim.Adam(self.model_.parameters(), lr=self.lr)
 
-        base_loss = torch.nn.BCEWithLogitsLoss() if soft else torch.nn.CrossEntropyLoss()
-
-        def loss_fn(logits, target):
-            return base_loss(logits.squeeze(1), target) if soft else base_loss(logits, target)
+        loss_fn = torch.nn.CrossEntropyLoss()
 
         best_loss, best_state, bad_epochs = float("inf"), None, 0
         for epoch in range(self.epochs):
@@ -125,7 +117,7 @@ class TorchMLPHead:
         return self
 
     def predict_proba(self, X):
-        """Always (n, 2), whatever the target mode, so callers don't care."""
+        """(n, 2), the shape sklearn's classifiers return."""
         X = np.asarray(X, dtype=np.float32)
         device = self.device
         self.model_.to(device).eval()
@@ -133,12 +125,7 @@ class TorchMLPHead:
         with torch.no_grad():
             for start in range(0, len(X), 8192):
                 batch = torch.from_numpy(X[start:start + 8192]).to(device)
-                logits = self.model_(batch)
-                if self.target == "soft":
-                    p = torch.sigmoid(logits).squeeze(1).cpu().numpy()
-                    out.append(np.column_stack([1.0 - p, p]))
-                else:
-                    out.append(torch.softmax(logits, dim=1).cpu().numpy())
+                out.append(torch.softmax(self.model_(batch), dim=1).cpu().numpy())
         return np.vstack(out)
 
     def predict(self, X):

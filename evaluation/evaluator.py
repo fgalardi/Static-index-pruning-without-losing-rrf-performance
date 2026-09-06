@@ -13,17 +13,19 @@ from routing.confidence_router import ConfidenceRouter
 from retrieval.biencoder_retriever import BiEncoderRetriever
 from retrieval.bm25_retriever import BM25Retriever
 from data.dataset_loader import load_msmarco_qrels
-from data.feature_groups import (LABEL2ID, NON_FEATURE_COLUMNS, TARGET_MODES,
-                                 encode_labels)
+from data.feature_groups import LABEL2ID, NON_FEATURE_COLUMNS, encode_labels
 from data.label_generator import MSMARCO_DIR
 import random
 from scipy.stats import shapiro, ttest_rel, wilcoxon
 from sklearn.metrics import f1_score, accuracy_score
 import time
 
-# Same cutoff used by data/label_generator.py to build the labels
-# (top-10 + nDCG@10), so evaluation matches the conditions the ground
-# truth was defined under.
+# Evaluation cutoff. It matches the depth the DL'19/'20 labels are built
+# at (top-10 + nDCG@10 in label_generator.generate_labels), which is what
+# the oracle row is derived from. The training labels no longer share it:
+# they come from the rank of the relevant passage down to depth 1000
+# (generate_labels_by_rank), precisely because a top-10 cutoff is what made
+# them uninformative on MS MARCO's single-judgement qrels.
 NUM_RESULTS = 100
 
 # Candidate-pool depth retrieved by each arm *before* RRF merges them; the
@@ -46,7 +48,7 @@ class evaluator:
             evaluation. Default to the MS MARCO indexes; the zero-shot BEIR
             driver passes per-collection ones.
         :param neuralrouter/featurerouter: which trained variant to
-            evaluate, e.g. NeuralRouter(head="mlp", target="soft"). The
+            evaluate, e.g. NeuralRouter(head="mlp"). The
             defaults must match an artifact that actually exists in
             artifacts/. Note the routers themselves are never re-fitted
             here: they load models trained on MS MARCO and are applied
@@ -304,9 +306,7 @@ def main():
     # is keyed by the combination.
     parser.add_argument("--neural-encoder", default="minilm", choices=list(EMBEDDERS))
     parser.add_argument("--neural-head", default="logreg", choices=HEADS)
-    parser.add_argument("--neural-target", default="hard", choices=TARGET_MODES)
     parser.add_argument("--feature-model", default="xgboost", choices=MODEL_TYPES)
-    parser.add_argument("--feature-target", default="hard", choices=TARGET_MODES)
     args = parser.parse_args()
 
     tag = "_".join(args.sets)
@@ -323,9 +323,8 @@ def main():
         routers.append("prompt")
 
     ev = evaluator(
-        neuralrouter=NeuralRouter(encoder=args.neural_encoder, head=args.neural_head,
-                                  target=args.neural_target),
-        featurerouter=FeatureRouter(args.feature_model, target=args.feature_target),
+        neuralrouter=NeuralRouter(encoder=args.neural_encoder, head=args.neural_head),
+        featurerouter=FeatureRouter(args.feature_model),
         promptrouter=PromptBasedRouter(model_path=args.prompt_model,
                                        tensor_parallel_size=args.prompt_tp))
 

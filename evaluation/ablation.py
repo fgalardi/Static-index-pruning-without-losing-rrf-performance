@@ -69,10 +69,7 @@ class AblationStudy:
         # Built through feature_router's own factory so the ablation always
         # reflects the router as actually trained, whichever model type is
         # selected.
-        # Hard targets only: the ablation compares feature groups by
-        # classification metrics, so a regressor's continuous output would
-        # not fit metric_fn.
-        model = _build_model(self.model_type, "hard", random_state=self.random_state)
+        model = _build_model(self.model_type, random_state=self.random_state)
         model.fit(X_train, self.y_train)
         y_pred = model.predict(X_test)
         return self.metric_fn(self.y_test, y_pred)

@@ -11,7 +11,7 @@ from sentence_transformers import SentenceTransformer
 from sklearn.linear_model import LogisticRegression
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from data.feature_groups import ID2LABEL, TARGET_MODES, build_target
+from data.feature_groups import ID2LABEL, encode_labels
 # Defined in its own module so pickle records it as routing.heads.TorchMLPHead
 # instead of __main__.TorchMLPHead, which only this script could reload.
 from routing.heads import TorchMLPHead
@@ -62,26 +62,15 @@ class NeuralRouter:
     dominated by the embedder's forward pass.
     """
 
-    def __init__(self, encoder="minilm", head="logreg", model_dir=None, batch_size=256,
-                 target="hard"):
-        if target not in TARGET_MODES:
-            raise ValueError(f"Unknown target {target!r}, choose one of {TARGET_MODES}")
-        # scikit-learn classifiers require integer labels, so the linear
-        # probe can only learn the hard formulation. Fail loudly here rather
-        # than deep inside sklearn's own validation.
-        if head == "logreg" and target == "soft":
-            raise ValueError("head='logreg' cannot take soft targets "
-                             "(LogisticRegression requires integer labels); "
-                             "use head='mlp' with target='soft'")
+    def __init__(self, encoder="minilm", head="logreg", model_dir=None, batch_size=256):
         self.encoder = encoder
         self.model_path, self.prefix, self.normalize = EMBEDDERS[encoder]
         self.head_kind = head
-        self.target = target
         self.batch_size = batch_size
-        # One artifact per (encoder, head, target) so the variants don't overwrite
+        # One artifact per (encoder, head) so the variants don't overwrite
         # each other.
         self.model_dir = str(model_dir
-                             or HEADS_DIR / f"routing_head_{encoder}_{head}_{target}.joblib")
+                             or HEADS_DIR / f"routing_head_{encoder}_{head}.joblib")
         self._embedder = None
         self.head = None
 
@@ -108,7 +97,7 @@ class NeuralRouter:
     def _new_head(self):
         if self.head_kind == "logreg":
             return LogisticRegression(max_iter=1000)
-        return TorchMLPHead(target=self.target)
+        return TorchMLPHead()
 
     def train(self, train_df, cache_path=None):
         """
@@ -120,7 +109,7 @@ class NeuralRouter:
         system is measured on the same queries.
         """
         X = self.embed(train_df["query"], cache_path)
-        y = build_target(train_df, self.target)
+        y = encode_labels(train_df["label"])
 
         self.head = self._new_head().fit(X, y)
         Path(self.model_dir).parent.mkdir(parents=True, exist_ok=True)
@@ -153,17 +142,13 @@ def main():
                         help="frozen sentence embedder (default: minilm)")
     parser.add_argument("--head", default="logreg", choices=HEADS,
                         help="classification head on top of the embeddings")
-    parser.add_argument("--target", default="hard", choices=TARGET_MODES,
-                        help="hard = 0/1 class from the label; soft = sigmoid of the "
-                             "nDCG gap, so the loss weights each query by how much "
-                             "routing it wrong would cost (needs --head mlp)")
     parser.add_argument("--no-cache", action="store_true",
                         help="re-encode the queries instead of reusing the cached embeddings")
     args = parser.parse_args()
 
     train_df = pd.read_parquet("./labeled_queries.parquet")
 
-    router = NeuralRouter(encoder=args.encoder, head=args.head, target=args.target)
+    router = NeuralRouter(encoder=args.encoder, head=args.head)
     # Encoding is the only real cost, and the cache key depends on the
     # encoder alone: embeddings don't change when the head does, so trying
     # both heads re-encodes nothing.

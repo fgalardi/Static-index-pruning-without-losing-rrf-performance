@@ -35,7 +35,6 @@ import pyterrier as pt
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.dataset_loader import load_msmarco_qrels
-from data.feature_groups import TARGET_MODES
 from data.label_generator import MSMARCO_DIR
 from evaluation.evaluator import evaluator
 from routing.feature_router import MODEL_TYPES, FeatureRouter
@@ -74,9 +73,7 @@ def main():
     # file is keyed by the combination.
     parser.add_argument("--neural-encoder", default="minilm", choices=list(EMBEDDERS))
     parser.add_argument("--neural-head", default="logreg", choices=HEADS)
-    parser.add_argument("--neural-target", default="hard", choices=TARGET_MODES)
     parser.add_argument("--feature-model", default="xgboost", choices=MODEL_TYPES)
-    parser.add_argument("--feature-target", default="hard", choices=TARGET_MODES)
     args = parser.parse_args()
 
     tag = "_".join(args.sets)
@@ -89,9 +86,8 @@ def main():
 
     ev = evaluator(
         neuralrouter=NeuralRouter(encoder=args.neural_encoder,
-                                  head=args.neural_head,
-                                  target=args.neural_target),
-        featurerouter=FeatureRouter(args.feature_model, target=args.feature_target))
+                                  head=args.neural_head),
+        featurerouter=FeatureRouter(args.feature_model))
     # Run files are per set combination: reusing dl19's runs for a pooled
     # dl19+dl20 evaluation would silently drop half the topics.
     pivot = ev.evaluate_rankings(topics, qrels,
