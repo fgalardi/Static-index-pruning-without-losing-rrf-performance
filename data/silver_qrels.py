@@ -303,6 +303,72 @@ def fit_edges(ce_scores, reference_labels, n_grades=N_GRADES):
     return np.quantile(np.asarray(ce_scores, dtype=float), cuts)
 
 
+def fit_threshold(ce_scores, binary_labels, n_candidates=400):
+    """
+    UNA soglia binaria, scelta massimizzando l'F1 sulla classe rilevante.
+
+    Serve perche' l'assunzione dietro natural_threshold() -- "il modello e'
+    addestrato con obiettivo binario, quindi il suo zero e' la frontiera di
+    rilevanza" -- e' risultata empiricamente falsa: lo zero e' calibrato
+    sulla distribuzione di training del reranker (positivi ~50%), non su un
+    pool TREC dove i rilevanti sono il 15%. Alla soglia naturale il giudice
+    sovrastima i rilevanti.
+
+    Un solo scalare invece di tre: e' il riassunto piu' grossolano possibile
+    della calibrazione, quindi e' anche quello che trasferisce meglio fra
+    collezioni con distribuzioni di rilevanza diverse.
+    """
+    from sklearn.metrics import f1_score
+
+    s = np.asarray(ce_scores, dtype=float)
+    y = np.asarray(binary_labels, dtype=int)
+    candidates = np.quantile(s, np.linspace(0.01, 0.99, n_candidates))
+    scores = [f1_score(y, (s > t).astype(int), zero_division=0) for t in candidates]
+    best = int(np.argmax(scores))
+    return float(candidates[best]), float(scores[best])
+
+
+def fit_edges_kappa(ce_scores, reference_labels, n_grades=N_GRADES, n_grid=120,
+                    rounds=3):
+    """
+    Soglie che massimizzano la kappa di Cohen a pesi quadratici, invece di
+    riprodurre la distribuzione dei gradi del set di fit.
+
+    Il quantile matching allinea l'ISTOGRAMMA, ed e' fragile esattamente
+    quando il set di applicazione ha proporzioni diverse da quello di fit --
+    che e' il caso qui: DL'19 ha il 19.5% di grado 2, DL'20 il 9.0%, e
+    MS MARCO dev una terza proporzione ignota. Questo criterio ottimizza
+    invece la MAPPATURA punteggio -> grado, che e' la cosa che vorresti
+    davvero trasferisse.
+
+    Ricerca per coordinate a partire dalle soglie quantile, che sono un
+    punto di partenza gia' ragionevole. Le soglie restano ordinate per
+    costruzione.
+    """
+    from sklearn.metrics import cohen_kappa_score
+
+    s = np.asarray(ce_scores, dtype=float)
+    y = np.clip(np.asarray(reference_labels, dtype=int), 0, n_grades - 1)
+    grid = np.quantile(s, np.linspace(0.01, 0.99, n_grid))
+
+    edges = np.asarray(fit_edges(s, y, n_grades), dtype=float)
+    best = cohen_kappa_score(y, np.digitize(s, edges), weights="quadratic")
+
+    for _ in range(rounds):
+        improved = False
+        for i in range(len(edges)):
+            lo = edges[i - 1] if i > 0 else -np.inf
+            hi = edges[i + 1] if i + 1 < len(edges) else np.inf
+            for c in grid[(grid > lo) & (grid < hi)]:
+                trial = edges.copy(); trial[i] = c
+                k = cohen_kappa_score(y, np.digitize(s, trial), weights="quadratic")
+                if k > best:
+                    best, edges, improved = k, trial, True
+        if not improved:
+            break
+    return edges, float(best)
+
+
 def to_qrels(pool, mode="binary", edges=None, threshold=None):
     """
     qrels in formato PyTerrier: qid, docno, label.
@@ -338,7 +404,7 @@ def to_qrels(pool, mode="binary", edges=None, threshold=None):
 
 def build_silver_qrels(queries_df, bm25=None, biencoder=None, judge=None,
                        collection_path=MSMARCO_COLLECTION, pool_k=POOL_K,
-                       mode="binary", edges=None, cache_path=None):
+                       mode="binary", edges=None, cache_path=None, threshold=None):
     """pool -> testo -> giudizio -> qrels. Restituisce (silver_qrels, pool)."""
     if cache_path and Path(cache_path).exists():
         # Il cache contiene gia' qid, docno e ce_score: niente retrieval,
@@ -350,13 +416,13 @@ def build_silver_qrels(queries_df, bm25=None, biencoder=None, judge=None,
         pool = build_pool(queries_df, bm25, biencoder, k=pool_k)
         pool = attach_text(pool, queries_df, collection_path)
         pool = judge_pool(pool, judge, cache_path=cache_path)
-    return to_qrels(pool, mode=mode, edges=edges), pool
+    return to_qrels(pool, mode=mode, edges=edges, threshold=threshold), pool
 
 
 def generate_labels_silver(queries_df, epsilon, bm25=None, biencoder=None,
                            judge=None, collection_path=MSMARCO_COLLECTION,
                            pool_k=POOL_K, mode="binary", edges=None,
-                           cache_path=None):
+                           cache_path=None, threshold=None):
     """
     Il gemello di data.label_generator.generate_labels, con i silver qrels
     al posto dei qrel originali.
@@ -373,15 +439,28 @@ def generate_labels_silver(queries_df, epsilon, bm25=None, biencoder=None,
 
     silver, _ = build_silver_qrels(queries_df, bm25, biencoder, judge,
                                    collection_path, pool_k, mode, edges,
-                                   cache_path)
+                                   cache_path, threshold)
     return generate_labels(queries_df, silver, epsilon,
                            bm25=bm25, biencoder=biencoder)
 
 
-def load_edges(path):
+def load_calibration(path):
+    """L'intero file di calibrazione: soglie quantile, soglie kappa, soglia
+    binaria. Ritorna un dict vuoto se il file non esiste."""
     import json
+    if not Path(path).exists():
+        return {}
     with open(path) as f:
-        return json.load(f)["edges"]
+        return json.load(f)
+
+
+def load_edges(path, objective="kappa"):
+    """Soglie graduate. objective='kappa' preferisce quelle robuste allo
+    shift, con fallback su quelle quantile se il file e' di un run vecchio."""
+    cal = load_calibration(path)
+    if objective == "kappa" and cal.get("edges_kappa"):
+        return cal["edges_kappa"]
+    return cal["edges"]
 
 
 def main():
@@ -394,7 +473,9 @@ def main():
                    help="split MS MARCO da rietichettare (tipicamente: dev)")
     p.add_argument("--mode", default="binary", choices=("binary", "graded"))
     p.add_argument("--edges", default=str(SILVER_DIR / "grade_edges.json"),
-                   help="soglie di graduazione, per --mode graded")
+                   help="file di calibrazione (soglie graduate e binaria)")
+    p.add_argument("--objective", default="kappa", choices=("kappa", "quantile"),
+                   help="quali soglie graduate usare dal file di calibrazione")
     p.add_argument("--judge", default=DEFAULT_JUDGE)
     p.add_argument("--fast-judge", action="store_true",
                    help=f"scorciatoia per --judge {FAST_JUDGE}")
@@ -430,12 +511,21 @@ def main():
 
     name = FAST_JUDGE if args.fast_judge else args.judge
     judge = Judge(name, device=args.device, batch_size=args.batch_size)
-    edges = load_edges(args.edges) if args.mode == "graded" else None
+    cal = load_calibration(args.edges)
+    edges = load_edges(args.edges, args.objective) if args.mode == "graded" else None
+    # In binario si usa la soglia calibrata se c'e': quella "naturale" e'
+    # risultata sbagliata sui pool TREC.
+    threshold = cal.get("threshold") if args.mode == "binary" else None
+    if args.mode == "binary":
+        print("  soglia binaria: "
+              + (f"calibrata {threshold:.4f}" if threshold is not None
+                 else "naturale (nessuna calibrazione nel file)"))
 
     cache = SILVER_DIR / f"pool_{args.split}_{name.replace('/', '_')}_k{args.pool_k}.parquet"
     labeled = generate_labels_silver(queries_df, args.epsilon, judge=judge,
                                      pool_k=args.pool_k, mode=args.mode,
-                                     edges=edges, cache_path=str(cache))
+                                     edges=edges, threshold=threshold,
+                                     cache_path=str(cache))
 
     out = args.out or f"./labeled_queries_{args.split}_silver.parquet"
     labeled.to_parquet(out, index=False)

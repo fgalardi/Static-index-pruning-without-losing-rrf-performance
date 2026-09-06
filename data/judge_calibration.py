@@ -52,7 +52,8 @@ import pandas as pd
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.silver_qrels import (DEFAULT_JUDGE, MSMARCO_COLLECTION, N_GRADES,
-                               SILVER_DIR, Judge, attach_text, fit_edges)
+                               SILVER_DIR, Judge, attach_text, fit_edges,
+                               fit_edges_kappa, fit_threshold)
 
 # Annate TREC DL su MS MARCO v2. Tutte con giudizi NIST profondi e graduati
 # 0..3, prodotti con le stesse linee guida di DL'19/'20.
@@ -171,14 +172,34 @@ def calibrate(source, judge=None, max_per_query=None, n_grades=N_GRADES):
     judge = judge or Judge()
     pairs["ce_score"] = judge.score(pairs["query"], pairs["text"])
 
-    edges = fit_edges(pairs["ce_score"], pairs["nist_label"], n_grades=n_grades)
-
     dist = np.bincount(np.clip(pairs["nist_label"], 0, n_grades - 1),
                        minlength=n_grades) / len(pairs)
     print(f"  distribuzione gradi NIST: "
           + ", ".join(f"{g}={p:.3f}" for g, p in enumerate(dist)))
-    print(f"  soglie stimate: " + ", ".join(f"{e:.4f}" for e in edges))
-    return edges, pairs
+
+    # (1) quantile matching: riproduce l'istogramma del set di fit. Fragile
+    #     quando il set di applicazione ha proporzioni diverse.
+    edges_q = fit_edges(pairs["ce_score"], pairs["nist_label"], n_grades=n_grades)
+    print("  soglie quantile: " + ", ".join(f"{e:.4f}" for e in edges_q))
+
+    # (2) massimizzazione della kappa: ottimizza la mappatura punteggio->grado
+    #     invece della forma della distribuzione. E' quella da usare.
+    edges_k, kappa = fit_edges_kappa(pairs["ce_score"], pairs["nist_label"],
+                                     n_grades=n_grades)
+    print("  soglie kappa:    " + ", ".join(f"{e:.4f}" for e in edges_k)
+          + f"   (kappa in-sample {kappa:.3f})")
+
+    # (3) soglia binaria calibrata: UN solo scalare, quindi il canale di
+    #     leakage piu' stretto possibile e il trasferimento piu' robusto.
+    thr, f1 = fit_threshold(pairs["ce_score"], (pairs["nist_label"] >= 2).astype(int))
+    print(f"  soglia binaria:  {thr:.4f}   (F1 in-sample {f1:.3f}, "
+          f"contro la naturale 0.5)")
+
+    return {"edges": [float(e) for e in edges_q],
+            "edges_kappa": [float(e) for e in edges_k],
+            "kappa_in_sample": float(kappa),
+            "threshold": float(thr),
+            "threshold_f1_in_sample": float(f1)}, pairs
 
 
 def main():
@@ -199,12 +220,12 @@ def main():
     args = p.parse_args()
 
     judge = Judge(args.judge, device=args.device, batch_size=args.batch_size)
-    edges, pairs = calibrate(args.fit, judge, max_per_query=args.max_per_query)
+    cal, pairs = calibrate(args.fit, judge, max_per_query=args.max_per_query)
 
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, "w") as f:
         json.dump({
-            "edges": [float(e) for e in edges],
+            **cal,
             "judge": args.judge,
             "fitted_on": DL_V2.get(int(args.fit)) if args.fit.isdigit() else args.fit,
             "n_pairs": int(len(pairs)),

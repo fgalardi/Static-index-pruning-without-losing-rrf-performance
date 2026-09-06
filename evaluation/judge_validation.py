@@ -57,7 +57,8 @@ import pandas as pd
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.judge_calibration import SOURCES, load_judged_pairs
 from data.silver_qrels import (DEFAULT_JUDGE, N_GRADES, SILVER_DIR, Judge,
-                               build_silver_qrels, load_edges, natural_threshold)
+                               build_silver_qrels, load_calibration, load_edges,
+                               natural_threshold)
 
 # Binarizzazione standard del TREC DL: per MRR e MAP, NIST considera
 # rilevante un passaggio di grado >= 2 (2 = highly relevant, 3 = perfectly
@@ -79,6 +80,34 @@ def section(title):
 # ---------------------------------------------------------------------------
 # controllo 1: documento
 # ---------------------------------------------------------------------------
+
+def dump_disagreements(pairs, edges, n=15, out_path=None):
+    """
+    Le coppie che NIST giudica perfettamente rilevanti (grado 3) e che il
+    giudice mette in fondo alla scala.
+
+    Questa cella della matrice di confusione e' l'unica che NESSUNA soglia
+    puo' spiegare: se il punteggio grezzo e' nel quantile piu' basso, non
+    esiste calibrazione che lo risollevi. O il giudice sbaglia proprio, o --
+    piu' probabile quando la percentuale e' alta come qui -- al giudice e'
+    arrivato il testo sbagliato. Leggerne una decina a mano distingue i due
+    casi in due minuti, cosa che nessuna metrica aggregata puo' fare.
+    """
+    silver = np.digitize(pairs["ce_score"], np.asarray(edges, dtype=float))
+    worst = pairs[(pairs["nist_label"] == 3) & (silver == 0)].copy()
+    worst = worst.sort_values("ce_score")
+
+    print(f"\n{len(worst)} coppie NIST=3 giudicate silver=0. Prime {min(n, len(worst))}:")
+    for _, r in worst.head(n).iterrows():
+        print("\n" + "-" * 70)
+        print(f"qid {r['qid']}  docno {r['docno']}  score {r['ce_score']:.4f}")
+        print(f"QUERY: {r['query']!r}")
+        print(f"TESTO: {str(r['text'])[:400]!r}")
+    if out_path:
+        worst.to_parquet(out_path, index=False)
+        print(f"\ntutte salvate in {out_path}")
+    return worst
+
 
 def validate_documents(source, judge, edges=None, max_per_query=None):
     from scipy.stats import spearmanr
@@ -208,6 +237,12 @@ def main():
     p.add_argument("--max-per-query", type=int, default=None)
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--device", default="cuda")
+    p.add_argument("--objective", default="kappa", choices=("kappa", "quantile"),
+                   help="quali soglie graduate validare")
+    p.add_argument("--dump-errors", type=int, default=0, metavar="N",
+                   help="stampa N coppie NIST=3 giudicate 0, con query e testo "
+                        "completo. Serve a capire se e' il giudice a sbagliare o "
+                        "se gli sta arrivando il passaggio sbagliato.")
     p.add_argument("--routing-labels", action="store_true",
                    help="esegue anche il CONTROLLO 2, che gira retrieval su "
                         "DL'19/'20. Una volta sola, alla fine.")
@@ -216,13 +251,20 @@ def main():
     args = p.parse_args()
 
     judge = Judge(args.judge, device=args.device, batch_size=args.batch_size)
-    edges = None
-    if os.path.exists(args.edges):
-        edges = load_edges(args.edges)
-        print(f"soglie caricate da {args.edges}: "
+    edges, cal = None, load_calibration(args.edges)
+    if cal:
+        edges = load_edges(args.edges, args.objective)
+        print(f"soglie {args.objective} da {args.edges}: "
               + ", ".join(f"{e:.4f}" for e in edges))
+        if cal.get("threshold") is not None:
+            print(f"soglia binaria calibrata: {cal['threshold']:.4f}")
 
-    validate_documents(args.held_out, judge, edges, max_per_query=args.max_per_query)
+    pairs = validate_documents(args.held_out, judge, edges,
+                               max_per_query=args.max_per_query)
+
+    if args.dump_errors and edges is not None:
+        dump_disagreements(pairs, edges, n=args.dump_errors,
+                           out_path=str(SILVER_DIR / f"disagreements_{args.held_out}.parquet"))
 
     if args.routing_labels:
         validate_routing_labels(judge, edges, mode=args.mode)
