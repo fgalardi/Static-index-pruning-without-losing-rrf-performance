@@ -394,6 +394,12 @@ def main():
                    help=f"scorciatoia per --judge {FAST_JUDGE}")
     p.add_argument("--pool-k", type=int, default=POOL_K)
     p.add_argument("--epsilon", type=float, default=EPSILON)
+    p.add_argument("--sample", type=int, default=0,
+                   help="sottocampiona le query PRIMA di giudicare (0 = tutte). "
+                        "Il costo del giudice e' lineare nelle query: su 'train' "
+                        "(500k query x ~30 documenti = 15M coppie) sottocampionare "
+                        "a 100k allinea il costo a quello che feature_extractor "
+                        "campiona comunque di default.")
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--device", default="cuda")
     p.add_argument("--out", default=None,
@@ -409,6 +415,12 @@ def main():
     # il confronto silver-vs-originale sulle STESSE query.
     queries_df = queries_df[queries_df["qid"].isin(set(qrels_df["qid"].unique()))]
     print(f"{args.split}: {len(queries_df)} query giudicate")
+
+    if args.sample and len(queries_df) > args.sample:
+        # Campionamento non stratificato: la label non esiste ancora, e'
+        # esattamente quello che stiamo per costruire.
+        queries_df = queries_df.sample(args.sample, random_state=42)
+        print(f"  sottocampionate a {len(queries_df)} query")
 
     name = FAST_JUDGE if args.fast_judge else args.judge
     judge = Judge(name, device=args.device, batch_size=args.batch_size)
