@@ -26,9 +26,8 @@ def _build_model(model_type, **params):
 
     Classifiers only: label_generator writes a discrete winner per query
     and that is the whole target. The soft variant (regressing a sigmoid of
-    the nDCG gap) is gone along with the nDCG-based labels it was there to
-    rescue -- the rank-based margin now decides what counts as a near-tie,
-    and near-ties never reach the model.
+    the nDCG gap) is gone -- epsilon already decides what counts as a
+    near-tie, and near-ties never reach the model.
     """
     if model_type == "xgboost":
         import xgboost as xgb

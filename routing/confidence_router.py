@@ -11,9 +11,9 @@ from retrieval.qpptk_index_adapter import compute_uniform_clarity
 PROBE_SIZE = 10
 
 # Margin the dense retriever's clarity must beat BM25's by. 0.0 = plain
-# argmax. NOTE: this is NOT the same scale as label_generator.py's margins
-# (nDCG@10 on the pooled splits, log-rank on the training ones) -- clarity
-# lives on a different scale again, so don't copy those values across.
+# argmax. NOTE: this is NOT the same scale as label_generator.py's
+# epsilon=0.05, which is a margin on nDCG@10 -- clarity lives on a
+# different scale, so don't copy that value across.
 CLARITY_EPSILON = 0.0
 
 DEFAULT_LABEL = "bm25"

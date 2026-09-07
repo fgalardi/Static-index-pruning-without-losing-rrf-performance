@@ -20,12 +20,9 @@ from scipy.stats import shapiro, ttest_rel, wilcoxon
 from sklearn.metrics import f1_score, accuracy_score
 import time
 
-# Evaluation cutoff. It matches the depth the DL'19/'20 labels are built
-# at (top-10 + nDCG@10 in label_generator.generate_labels), which is what
-# the oracle row is derived from. The training labels no longer share it:
-# they come from the rank of the relevant passage down to depth 1000
-# (generate_labels_by_rank), precisely because a top-10 cutoff is what made
-# them uninformative on MS MARCO's single-judgement qrels.
+# Same cutoff used by data/label_generator.py to build the labels
+# (top-10 + nDCG@10), so evaluation matches the conditions the ground
+# truth was defined under.
 NUM_RESULTS = 100
 
 # Candidate-pool depth retrieved by each arm *before* RRF merges them; the
