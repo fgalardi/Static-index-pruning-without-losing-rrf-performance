@@ -11,14 +11,17 @@ mapping shouldn't pay that cost.
 import pandas as pd
 
 # Columns that are identifiers/targets, never model features.
-# rank_bm25 / rank_semantic / delta (the rank-labelled splits) and
-# ndcg_bm25 / ndcg_semantic (the pooled ones) are the per-query values
-# label_generator derives the label from: they come from the qrels, so
-# feeding them to a model would be straight target leakage. Listed here as
-# a guard -- they are not part of features.parquet today.
+# Every labelling mode in label_generator writes the per-query quantities
+# it derived the label from -- rank_bm25 / rank_semantic / delta for the
+# rank mode, ndcg_bm25 / ndcg_semantic for the pooled one, plus diff_std /
+# n_variants / votes_semantic for the variant mode. They all come from the
+# qrels, so feeding any of them to a model would be straight target
+# leakage. Listed here as a guard -- they are not part of features.parquet
+# today.
 NON_FEATURE_COLUMNS = ["qid", "query", "label",
                        "rank_bm25", "rank_semantic", "delta",
-                       "ndcg_bm25", "ndcg_semantic"]
+                       "ndcg_bm25", "ndcg_semantic",
+                       "diff_std", "n_variants", "votes_semantic"]
 
 # Same convention as routing/neural_routing.py, so both routers agree.
 LABEL2ID = {"bm25": 0, "semantic": 1}
