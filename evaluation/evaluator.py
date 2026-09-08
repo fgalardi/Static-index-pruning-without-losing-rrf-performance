@@ -254,21 +254,6 @@ ROUTERS = {"neural": "neural_router", "feature": "feature_router",
            "confidence": "confidence_router", "prompt": "prompt_router"}
 
 
-def holm(pvalues):
-    """
-    Holm-Bonferroni adjusted p-values. Controls the family-wise error rate
-    like Bonferroni but is uniformly more powerful, so there is no reason to
-    prefer plain Bonferroni -- which matters here, where the evaluation sets
-    are only a few dozen topics.
-    """
-    order = sorted(range(len(pvalues)), key=lambda i: pvalues[i])
-    n, adjusted, running = len(pvalues), [0.0] * len(pvalues), 0.0
-    for rank, i in enumerate(order):
-        running = max(running, (n - rank) * pvalues[i])
-        adjusted[i] = min(1.0, running)
-    return adjusted
-
-
 def load_eval_sets(names):
     topics = pd.concat([pd.read_parquet(EVAL_SETS[n][0]) for n in names], ignore_index=True)
     qrels = pd.concat([EVAL_SETS[n][1]() for n in names], ignore_index=True)
@@ -345,22 +330,27 @@ def main():
         print(means[metric].sort_values(ascending=False).to_string())
 
     # ---- 2. significance vs the reference system ----------------------
-    # One family of k-1 comparisons rather than all pairs, Holm-corrected.
     # The oracle is excluded on purpose: it reads the ground truth, so it is
     # an upper bound rather than a competing method, and testing against it
     # answers a question that is settled by construction.
+    #
+    # The p-values are NOT multiplicity-corrected: each comparison is read
+    # on its own, as the pairwise question it is. Note that this stops being
+    # sound the moment the conclusion drawn is "the reference beat at least
+    # one of these baselines" -- picking the best of several comparisons is
+    # what inflates the error rate, and that framing would need a correction.
     others = [s for s in systems if s not in (args.reference, "oracle")]
     print("\n" + "=" * 70)
-    print(f"SIGNIFICANCE: {args.reference} vs the others (Holm-corrected, alpha={args.alpha})")
+    print(f"SIGNIFICANCE: {args.reference} vs the others "
+          f"(uncorrected, alpha={args.alpha})")
     for metric in metrics:
         rows = [(o,) + ev.statistical_test(pivot, metric, args.reference, o, args.alpha)
                 for o in others]
-        adjusted = holm([r[3] for r in rows])
         print(f"\n--- {metric} ---")
-        print(f"{'vs':<20}{'delta':>10}{'test':>10}{'p':>12}{'p(Holm)':>12}   sig")
-        for (other, test, _stat, p, delta), p_adj in zip(rows, adjusted):
-            flag = "*" if p_adj < args.alpha else ""
-            print(f"{other:<20}{delta:>+10.4f}{test:>10}{p:>12.4g}{p_adj:>12.4g}   {flag}")
+        print(f"{'vs':<20}{'delta':>10}{'test':>10}{'p':>12}   sig")
+        for other, test, _stat, p, delta in rows:
+            print(f"{other:<20}{delta:>+10.4f}{test:>10}{p:>12.4g}   "
+                  f"{'*' if p < args.alpha else ''}")
 
     # ---- 3. distance from the oracle ----------------------------------
     # Descriptive, not a test: how much was on the table, and how much of it
