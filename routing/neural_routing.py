@@ -14,7 +14,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.feature_groups import ID2LABEL, encode_labels
 # Defined in its own module so pickle records it as routing.heads.TorchMLPHead
 # instead of __main__.TorchMLPHead, which only this script could reload.
-from routing.heads import TorchMLPHead
+from routing.heads import SELECT_ON, TorchMLPHead
 
 # encoder -> (path, query prefix, whether to L2-normalise)
 #
@@ -62,11 +62,16 @@ class NeuralRouter:
     dominated by the embedder's forward pass.
     """
 
-    def __init__(self, encoder="minilm", head="logreg", model_dir=None, batch_size=256):
+    def __init__(self, encoder="minilm", head="logreg", model_dir=None, batch_size=256,
+                 head_params=None):
+        """:param head_params: keyword arguments for the MLP head (epochs,
+        batch_size, lr, patience, select_on, ...). Ignored by the linear
+        probe, which has none of them."""
         self.encoder = encoder
         self.model_path, self.prefix, self.normalize = EMBEDDERS[encoder]
         self.head_kind = head
         self.batch_size = batch_size
+        self.head_params = head_params or {}
         # One artifact per (encoder, head) so the variants don't overwrite
         # each other.
         self.model_dir = str(model_dir
@@ -97,21 +102,44 @@ class NeuralRouter:
     def _new_head(self):
         if self.head_kind == "logreg":
             return LogisticRegression(max_iter=1000)
-        return TorchMLPHead()
+        return TorchMLPHead(**self.head_params)
 
-    def train(self, train_df, cache_path=None):
+    def train(self, train_df, cache_path=None, eval_df=None):
         """
-        Fits the head and saves it. Deliberately reports nothing: the two
-        routers were previously scored on different sets here (this one on
-        dev, the feature router on a held-out slice of the training pool),
-        which made their numbers look comparable when they were not. All
-        evaluation now goes through evaluation/evaluator.py, where every
-        system is measured on the same queries.
+        Fits the head and saves it. Deliberately reports nothing beyond the
+        per-epoch validation line: the two routers were previously scored on
+        different sets here (this one on dev, the feature router on a
+        held-out slice of the training pool), which made their numbers look
+        comparable when they were not. All evaluation goes through
+        evaluation/evaluator.py, where every system is measured on the same
+        queries.
+
+        :param eval_df: labelled queries used for early stopping instead of
+            a slice of the training data. Its embeddings are deliberately
+            NOT cached: the training cache is keyed on the encoder alone and
+            has already gone stale twice after the training set changed, and
+            a validation set is small enough that re-encoding it costs
+            nothing.
         """
         X = self.embed(train_df["query"], cache_path)
         y = encode_labels(train_df["label"])
 
-        self.head = self._new_head().fit(X, y)
+        head = self._new_head()
+        fit_kwargs = {}
+        if eval_df is not None:
+            if not isinstance(head, TorchMLPHead):
+                print("head='logreg' has no early stopping; the eval set is ignored")
+            else:
+                fit_kwargs["eval_set"] = (self.embed(eval_df["query"]),
+                                          encode_labels(eval_df["label"]).to_numpy())
+                if {"ndcg_bm25", "ndcg_semantic"} <= set(eval_df.columns):
+                    fit_kwargs["eval_gap"] = (eval_df["ndcg_bm25"]
+                                              - eval_df["ndcg_semantic"]).to_numpy()
+                else:
+                    print("the eval set has no ndcg_bm25 / ndcg_semantic columns, "
+                          "so the routing gain cannot be reported")
+
+        self.head = head.fit(X, y, **fit_kwargs)
         Path(self.model_dir).parent.mkdir(parents=True, exist_ok=True)
         joblib.dump(self.head, self.model_dir)
         print(f"head saved to {self.model_dir}")
@@ -144,16 +172,44 @@ def main():
                         help="classification head on top of the embeddings")
     parser.add_argument("--no-cache", action="store_true",
                         help="re-encode the queries instead of reusing the cached embeddings")
+    parser.add_argument("--dev", default=None,
+                        help="labelled queries parquet to early-stop on (e.g. a sample of "
+                             "MS MARCO dev). Without it the head carves a slice out of the "
+                             "training set, which inherits any skew that set has")
+    # Head hyper-parameters. Defaults match TorchMLPHead's own, so leaving
+    # them alone reproduces the previous behaviour exactly.
+    parser.add_argument("--select-on", default="loss", choices=SELECT_ON,
+                        help="what early stopping keeps: the lowest validation loss, or "
+                             "the highest routing gain (needs --dev with the ndcg columns)")
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--head-batch-size", type=int, default=1024,
+                        help="examples per gradient step. On a small training set the "
+                             "default leaves only a handful of updates per epoch")
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--hidden-dim", type=int, default=256)
+    parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--patience", type=int, default=5)
+    parser.add_argument("--val-fraction", type=float, default=0.1,
+                        help="size of the internal validation slice, used only when "
+                             "--dev is not given")
     args = parser.parse_args()
 
     train_df = pd.read_parquet("./labeled_queries.parquet")
+    eval_df = pd.read_parquet(args.dev) if args.dev else None
+    if eval_df is not None:
+        print(f"early stopping on {len(eval_df)} queries from {args.dev}")
 
-    router = NeuralRouter(encoder=args.encoder, head=args.head)
+    head_params = dict(epochs=args.epochs, batch_size=args.head_batch_size, lr=args.lr,
+                       hidden_dim=args.hidden_dim, dropout=args.dropout,
+                       patience=args.patience, val_fraction=args.val_fraction,
+                       select_on=args.select_on)
+    router = NeuralRouter(encoder=args.encoder, head=args.head,
+                          head_params=head_params if args.head == "mlp" else None)
     # Encoding is the only real cost, and the cache key depends on the
     # encoder alone: embeddings don't change when the head does, so trying
     # both heads re-encodes nothing.
     cache = None if args.no_cache else str(EMBEDDINGS_DIR / f"query_emb_{args.encoder}_train.npy")
-    router.train(train_df, cache_path=cache)
+    router.train(train_df, cache_path=cache, eval_df=eval_df)
 
 
 if __name__ == "__main__":
