@@ -1,70 +1,168 @@
 # Results
 
-Neural router: MiniLM + MLP head, hard targets. Feature router: XGBoost, hard targets.
+## 1. Setup
 
-## 1. DL'19 + DL'20 (87 topics)
+### 1.1 Collection and retrievers
+
+MS MARCO passage v1, about 8.8M passages. The two systems the router chooses
+between are built once and never re-fitted afterwards.
+
+**BM25.** A Terrier index built with Terrier's own stopword list and the Porter
+stemmer, retrieved with `wmodel="BM25"`. Queries go through Terrier's own
+tokeniser before retrieval rather than a hand-written one, so query and document
+segmentation are identical by construction; it also disposes of the characters
+Terrier's query parser would otherwise read as operators.
+
+**Dense (biencoder).** `intfloat/e5-base-v2` through `pyterrier_dr`. The
+collection is encoded once into a FlexIndex and retrieved by approximate nearest
+neighbour (FAISS HNSW).
+
+Both are PyTerrier transformers, which is what makes a router a *filter*: it
+labels each query and each branch retrieves only the queries assigned to it. The
+ranking a routed query receives is the one its retriever would have produced
+anyway — a router is a switch, not a new ranking function. That fact governs how
+the significance tests in section 2 have to be read.
+
+### 1.2 Training labels
+
+Labels come from the MS MARCO train queries that carry a judgement. Both
+retrievers run to depth 10, nDCG@10 is computed per query, and the label is the
+winner:
+
+```
+gap = ndcg_bm25 - ndcg_semantic
+label = bm25      if gap >  ε
+        semantic  if gap < -ε
+        (dropped) otherwise,        ε = 0.05
+```
+
+The margin is symmetric on purpose: a query the two systems tie on gets no label
+and leaves the dataset, rather than being pushed into one class by an asymmetric
+"X otherwise" rule, which would inflate that class with cases carrying no signal.
+
+This yields **270,859 labelled training queries**, split 68.1% `semantic` /
+31.9% `bm25`. That prior is not incidental — it turns out to carry most of the
+gain any router can collect (section 2). The dev split is labelled identically
+and used for validation and threshold work.
+
+The evaluation splits are labelled the same way but the judgements behind them
+are of a different quality: TREC DL'19 and DL'20 contribute 43 and 54 judged
+topics, deeply pooled and graded, of which **87 survive the near-tie filter**.
+MS MARCO train, by contrast, has about one judged passage per query — the
+consequences of that are measured in section 5.
+
+### 1.3 Query features
+
+32 numeric features per query, in six groups. Only the post-retrieval group
+requires an actual retrieval (BM25, top 10); everything else is computed from
+the query string alone.
+
+| Group | n | What it measures | Computed with |
+|---|---|---|---|
+| post_retrieval | 5 | score gap and variance of BM25's top 10, Clarity, NQC, PRF-IDF | qpptk on the BM25 index |
+| lexical | 6 | length, idf statistics, vocabulary richness | index statistics |
+| syntactic | 12 | POS ratios, named-entity types, noun-phrase density | spaCy `en_core_web_sm` |
+| semantic | 3 | embedding norm, embedding variance over 5 paraphrases, semantic density | all-MiniLM-L6-v2, T5 paraphraser |
+| structural | 4 | boolean operators, quotes, numeric terms, question type | surface patterns |
+| lm_based | 2 | perplexity, token distribution entropy | GPT-2 |
+
+Feature extraction is the slowest stage of the pipeline, so the training pool is
+subsampled — 100,000 queries, stratified by label — before it runs. The
+evaluation splits are always extracted whole.
+
+Note that `embedding_variance` is computed over paraphrases sampled from the T5
+model without a fixed seed, so it is the one feature that differs between two
+extractions of the same queries. It is enough to move the feature router by a
+few thousandths of nDCG between otherwise identical runs.
+
+### 1.4 The two routers
+
+Both are binary classifiers over the same labels; they differ in what they see.
+
+| | feature_router | neural_router |
+|---|---|---|
+| input | the 32 numeric features | the raw query string |
+| representation | — | frozen sentence embedder |
+| model | XGBoost classifier | trainable head on the embedding |
+| trained parameters | trees | 99,074 (MiniLM) / 197,378 (DistilBERT) |
+
+The **feature router** is a gradient-boosted tree classifier over the feature
+table, which is what makes the leave-one-group-out ablation of section 4
+possible.
+
+The **neural router** freezes the embedder and trains only the head, so a
+query's embedding never changes during training and the embeddings are computed
+once and cached. Two embedders are compared — MiniLM (384-d, contrastively
+trained at sentence level) and DistilBERT (768-d) — and two heads: a logistic
+regression, which answers "is the routing signal linearly available in this
+embedding space?", and an MLP with one 256-unit hidden layer, ReLU, dropout 0.1
+and two output logits, trained with cross-entropy and Adam, with early stopping
+on a validation split.
+
+## 2. DL'19 + DL'20 (87 topics)
+
+Neural router: MiniLM + MLP head. Feature router: XGBoost. Both trained on the
+3,000 training queries with the largest |nDCG gap| between the two retrievers,
+drawn within each class so the natural prior is preserved (960 bm25 / 2,040
+semantic).
 
 | System | nDCG@10 | MRR | MAP@100 |
 |---|---|---|---|
 | oracle | 0.6821 | 0.9118 | 0.4238 |
-| feature_router | 0.5838 | 0.8171 | 0.3729 |
-| neural_router | 0.5809 | 0.7976 | 0.3735 |
+| neural_router | 0.5813 | 0.7944 | 0.3793 |
+| feature_router | 0.5799 | 0.8015 | 0.3575 |
 | rrf | 0.5780 | 0.8597 | 0.3687 |
 | biencoder | 0.5743 | 0.7711 | 0.3625 |
-| random | 0.5039 | 0.7556 | 0.2913 |
+| random | 0.4894 | 0.7450 | 0.2743 |
 | bm25 | 0.4614 | 0.7875 | 0.2817 |
 
-### Significance vs neural_router (Wilcoxon, Holm, α = 0.05)
+### Significance vs neural_router (α = 0.05)
 
-| vs | nDCG@10 Δ | p(Holm) | MAP@100 Δ | p(Holm) | MRR Δ | p(Holm) |
+Each row is a paired test on the 87 per-topic values. The test is chosen per
+comparison: Wilcoxon signed-rank, or a paired t-test where the differences pass
+a Shapiro-Wilk check (only MAP@100 vs rrf, marked †). The p-values are not
+adjusted for multiplicity, since every comparison is read on its own rather
+than as "the router beat at least one of these".
+
+| vs | nDCG@10 Δ | p | MAP@100 Δ | p | MRR Δ | p |
 |---|---|---|---|---|---|---|
-| bm25 | +0.1194 | **0.0036** | +0.0918 | **0.0075** | +0.0101 | 1.000 |
-| random | +0.0770 | **0.0334** | +0.0822 | **0.0075** | +0.0421 | 1.000 |
-| biencoder | +0.0066 | 1.000 | +0.0110 | 0.710 | +0.0265 | 0.687 |
-| rrf | +0.0029 | 0.934 | +0.0048 | 1.000 | −0.0620 | 0.200 |
-| feature_router | −0.0029 | 1.000 | +0.0006 | 0.594 | −0.0194 | 1.000 |
+| bm25 | +0.1198 | **0.00079** | +0.0976 | **0.0015** | +0.0070 | 0.815 |
+| random | +0.0918 | **0.0026** | +0.1050 | **0.000052** | +0.0495 | 0.169 |
+| biencoder | +0.0070 | 0.674 | +0.0168 | 0.263 | +0.0234 | 0.244 |
+| rrf | +0.0033 | 0.556 | +0.0106 | 0.501 † | −0.0652 | **0.0081** |
+| feature_router | +0.0014 | 0.881 | +0.0218 | 0.351 | −0.0070 | 0.765 |
 
-### Headroom vs oracle
-
-| Metric | best single | oracle | headroom | feature_router | neural_router | rrf |
-|---|---|---|---|---|---|---|
-| nDCG@10 | 0.5743 | 0.6821 | +0.1079 | +0.0095 (8.8%) | +0.0066 (6.1%) | +0.0037 (3.4%) |
-| MRR | 0.7875 | 0.9118 | +0.1243 | +0.0296 (23.8%) | +0.0101 (8.2%) | +0.0722 (58.1%) |
-| MAP@100 | 0.3625 | 0.4238 | +0.0613 | +0.0104 (16.9%) | +0.0110 (17.9%) | +0.0062 (10.1%) |
+Against the biencoder the routers leave most queries with the dense retriever,
+so the paired differences are exactly zero there and the test rests on the
+handful of diverted queries only. Non-significance in that row is absence of
+evidence, not evidence of equivalence.
 
 ### Routing decision
 
 | Router | macro-F1 | F1(sem) | accuracy | ms/query |
 |---|---|---|---|---|
-| neural_router | 0.521 | 0.785 | 0.667 | 0.061 |
-| feature_router | 0.483 | 0.738 | 0.609 | 0.029 |
-| always-semantic | — | 0.775 | 0.632 | — |
-
-## 2. XGBoost gain importance (uniform = 0.0312)
-
-| Feature | gain | Feature | gain |
-|---|---|---|---|
-| score_variance | 0.1334 | token_distribution_entropy | 0.0303 |
-| question_types | 0.0550 | noun_phrase_density | 0.0303 |
-| min_idf | 0.0524 | nqc | 0.0303 |
-| boolean_operators | 0.0390 | idf_variance | 0.0288 |
-| semantic_density | 0.0372 | ent_PERSON | 0.0287 |
-| query_length | 0.0370 | avg_idf | 0.0282 |
-| max_idf | 0.0356 | ent_GPE | 0.0351 |
-| pos_PROPN | 0.0314 | | |
+| neural_router | 0.481 | 0.761 | 0.632 | 0.057 |
+| feature_router | 0.498 | 0.734 | 0.609 | 0.025 |
 
 ## 3. Leave-one-group-out ablation
 
-Baseline, all 32 features: F1 = 0.8043
+Baseline, all 32 features: F1 = 0.8254
 
 | Group | dropped | F1 without | contribution |
 |---|---|---|---|
-| lexical | 6 | 0.8019 | +0.00234 |
-| structural | 4 | 0.8029 | +0.00136 |
-| semantic | 3 | 0.8036 | +0.00069 |
-| lm_based | 2 | 0.8036 | +0.00064 |
-| post_retrieval | 5 | 0.8041 | +0.00018 |
-| syntactic | 12 | 0.8046 | −0.00034 |
+| post_retrieval | 5 | 0.8100 | **+0.01544** |
+| syntactic | 12 | 0.8254 | −0.00004 |
+| lexical | 6 | 0.8295 | −0.00415 |
+| structural | 4 | 0.8295 | −0.00415 |
+| semantic | 3 | 0.8301 | −0.00471 |
+| lm_based | 2 | 0.8345 | −0.00907 |
+
+The post-retrieval group is the only one that carries signal, and it carries an
+order of magnitude more of it than any group ever did on the full training
+pool. Those five features describe what BM25 actually returned — score gap and
+variance, Clarity, NQC, PRF-IDF — so they are only available once a retrieval
+has been run. Every other group has a contribution at or below zero: dropping
+it leaves the classifier no worse.
 
 ## 4. BEIR zero-shot
 
@@ -114,19 +212,32 @@ that ranks the twin first scores zero — it is penalised for a correct result,
 and the label built on that score records the wrong winner. This section
 measures how often that happens and what it costs.
 
-Measured by `evaluation/false_negatives.py` on 5000 randomly drawn training
-queries (seed 42). Per query: retrieve the top-10 with both systems, take the
-union minus the judged passage, and compare every candidate against the judged
-one. A candidate counts as a near-duplicate only if it clears **both** a dense
-and a lexical test. The dense judge is `all-MiniLM-L6-v2`, deliberately **not**
-the E5 model under evaluation: measuring similarity in the space the dense
-retriever ranks in would favour it by construction. nDCG@10 is then recomputed
-with the near-duplicates counted as relevant, and the label re-derived with the
-same symmetric ε = 0.05 rule.
+**The procedure.** For every query, BM25 and the biencoder each retrieve their
+top 10. The two lists are merged and the judged passage itself removed, leaving
+the candidates the retrievers put in front of the user without anyone having
+judged them. Each of those candidates is then compared against the one passage
+the qrels do mark relevant for that query. Whatever clears both tests below is
+counted as a near-duplicate of it; nDCG@10 is recomputed for both systems with
+those passages counted as relevant too, and the label re-derived with the same
+symmetric ε = 0.05 rule.
+
+**The two tests.** A candidate has to pass both a semantic and a lexical check.
+The semantic one is the cosine similarity between the two passages' embeddings.
+The lexical one is *containment*, the overlap coefficient between their sets of
+content tokens:
+
+```
+containment(A, B) = |A ∩ B| / min(|A|, |B|)
+```
+
+The conjunction matters. Cosine similarity alone drifts into "related topic":
+two passages about European capitals and museums can reach 0.95 while sharing
+almost no wording. Containment alone fires on shared boilerplate. Together they
+keep essentially only passages that say the same thing in the same words.
 
 All figures are a **lower bound**: only duplicates the retrievers actually
-returned inside the top-10 are visible, and only those can affect an nDCG@10
-label.
+returned inside the top 10 are visible here, and only those can affect an
+nDCG@10 label anyway.
 
 ### 5.1 Incidence, at two operating points
 
@@ -138,22 +249,7 @@ label.
 | … for the dense retriever | 13.7% | 23.1% |
 | mean near-duplicates per query | 0.451 | 0.924 |
 
-### 5.2 Sensitivity of the incidence to the thresholds
-
-| cosine | containment | queries affected | pairs |
-|---|---|---|---|
-| 0.95 | 0.80 | 18.4% | 1493 |
-| 0.90 | 0.70 | 25.7% | 2256 |
-| 0.85 | 0.60 | 32.3% | 3084 |
-| 0.80 | 0.50 | 40.8% | 4619 |
-
-Growth is smooth (+7.3, +6.6, +8.5 points per step) with no knee and no
-plateau: similarity here is a continuum, not two separable populations. The
-operating point is therefore not fragile — neighbouring thresholds give the
-same order of magnitude — but no threshold can claim to have found *all* the
-duplicates. The honest statement is the range with a declared operating point.
-
-### 5.3 Effect on the labels
+### 5.2 Effect on the labels
 
 | | strict | loose |
 |---|---|---|
@@ -161,7 +257,6 @@ duplicates. The honest statement is the range with a declared operating point.
 | **winner flips outright** | **1.0%** | **2.0%** |
 | decided → near-tie (label lost) | 1.1% | 1.7% |
 | near-tie → decided (label gained) | 5.8% | 12.3% |
-| mean \|nDCG gap\| before → after | 0.2718 → 0.3028 | 0.2718 → 0.3247 |
 
 Label distribution, before → after:
 
@@ -170,46 +265,3 @@ Label distribution, before → after:
 | tie | 0.459 → 0.412 | 0.459 → 0.353 |
 | semantic | 0.371 → 0.404 | 0.371 → 0.447 |
 | bm25 | 0.171 → 0.184 | 0.171 → 0.200 |
-
-### 5.4 Reading
-
-**Missing judgements do not overturn the routing labels.** Widening the
-definition until the incidence grows by 59% (25.7% → 40.8%) still leaves the
-share of outright flipped winners at 2.0%. At the loose setting the criterion
-is no longer selecting duplicates but plausibly-relevant unjudged passages in
-general — and even counting all of those as relevant, the per-query winner
-barely moves. This closes the hypothesis: qrels sparsity is not the source of
-the label noise the routers are failing on.
-
-**What the missing judgements do instead is suppress labels.** The dominant
-effect is near-ties becoming decided (5.8% strict, 12.3% loose), with the tie
-share falling from 45.9% to 35.3%. Expanding the qrels is therefore not a
-correction but an enlargement: it would recover roughly an eighth of the
-training set that the ε filter currently discards.
-
-**The incompleteness is directional, not random.** The dense retriever is hit
-harder than BM25 at both operating points (13.7% vs 9.6%; 23.1% vs 17.9%), and
-correcting for it moves the `semantic` share up by 3.3 points (strict) and 7.6
-points (loose) against 1.3 and 2.9 for `bm25`. Since the effect survives a
-doubling of the threshold width, it is not a tuning artefact: the sparse
-judgements of MS MARCO **systematically understate the dense retriever**. That
-bears on the validity of lexical-vs-dense comparisons on this collection in
-general, not only on the routing labels derived from them.
-
-**The measurement is degraded, and by a measurable amount.** The mean absolute
-nDCG gap between the two systems rises from 0.2718 to 0.3247 once the missing
-judgements are counted: with complete judgements the per-query decision is
-substantially sharper than the qrels make it look.
-
-### 5.5 Reproducing
-
-```bash
-python evaluation/false_negatives.py --sample 5000
-python evaluation/false_negatives.py --sample 5000 --cos 0.80 --containment 0.50 \
-    --out-prefix ./false_negatives_loose
-```
-
-The pair-level parquet keeps every candidate above cosine 0.70 with its
-similarity and containment, so section 5.2 can be recomputed at other
-thresholds without re-running retrieval. The per-query parquet stores the
-before/after nDCG and labels behind sections 5.1 and 5.3.

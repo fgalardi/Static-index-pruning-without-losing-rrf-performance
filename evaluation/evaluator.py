@@ -17,7 +17,7 @@ from data.feature_groups import LABEL2ID, NON_FEATURE_COLUMNS, encode_labels
 from data.label_generator import MSMARCO_DIR
 import random
 from scipy.stats import shapiro, ttest_rel, wilcoxon
-from sklearn.metrics import f1_score, accuracy_score
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
 import time
 
 # Same cutoff used by data/label_generator.py to build the labels
@@ -207,13 +207,20 @@ class evaluator:
         return self.featurerouter.predict_from_features(self._router_features(queries_df))
 
     def classification_metrics(self, test_queries_df, router):
+        """:return: (macro-F1, F1 of the semantic class, accuracy, confusion
+        matrix). The matrix rows are the true class and the columns the
+        predicted one, both ordered bm25 (0) then semantic (1) -- stated
+        explicitly rather than inferred from the data, so a router that
+        never predicts one of the two classes still produces a 2x2."""
         # label_generator.py writes labels as strings; the routers produce
         # 0/1, so encode the ground truth to match.
         y_true = encode_labels(test_queries_df["label"])
         y_pred = self._predict_routes(test_queries_df, router)
         return (f1_score(y_true, y_pred, average="macro"),
                 f1_score(y_true, y_pred),
-                accuracy_score(y_true, y_pred))
+                accuracy_score(y_true, y_pred),
+                confusion_matrix(y_true, y_pred, labels=[LABEL2ID["bm25"],
+                                                         LABEL2ID["semantic"]]))
 
     def time(self, queries_df, router, warmup=True):
         """Seconds per query for the routing decision alone (no retrieval),
@@ -375,13 +382,31 @@ def main():
     print("\n" + "=" * 70)
     print("ROUTING DECISION: accuracy and latency, on the same queries")
     print(f"{'router':<14}{'macro-F1':>10}{'F1(sem)':>10}{'accuracy':>10}{'ms/query':>12}")
+    matrices = {}
     for r in routers:
         try:
-            macro_f1, f1, acc = ev.classification_metrics(topics, r)
+            macro_f1, f1, acc, matrix = ev.classification_metrics(topics, r)
+            matrices[r] = matrix
             ms = ev.time(topics, r) * 1000
             print(f"{ROUTERS[r]:<14}{macro_f1:>10.3f}{f1:>10.3f}{acc:>10.3f}{ms:>12.3f}")
         except Exception as e:
             print(f"{ROUTERS[r]:<14}  failed: {e}")
+
+    # The confusion matrices say what the summary metrics hide: how many
+    # queries each router actually diverts to BM25, and how many of those
+    # were right. A router that leaves almost everything to the dense
+    # retriever scores well on accuracy and F1(sem) while deciding almost
+    # nothing, and only the matrix makes that visible.
+    for r, matrix in matrices.items():
+        (tn, fp), (fn, tp) = matrix
+        print(f"\n{ROUTERS[r]} — confusion matrix")
+        print(f"{'':<18}{'pred bm25':>12}{'pred semantic':>15}{'total':>9}")
+        print(f"{'true bm25':<18}{tn:>12}{fp:>15}{tn + fp:>9}")
+        print(f"{'true semantic':<18}{fn:>12}{tp:>15}{fn + tp:>9}")
+        print(f"{'total':<18}{tn + fn:>12}{fp + tp:>15}{tn + fp + fn + tp:>9}")
+        diverted = tn + fn
+        print(f"{'':<18}diverted to bm25: {diverted} of {tn + fp + fn + tp}"
+              + (f", {tn} correct (precision {tn / diverted:.3f})" if diverted else ""))
 
     means.rename("value").reset_index().to_csv(f"./results_{tag}_summary.csv", index=False)
     print(f"\nwrote ./results_{tag}_summary.csv and ./results_{tag}_per_query.csv")
