@@ -118,11 +118,18 @@ class QueryDataset(Dataset):
 def make_collate(tokenizer, max_length=32):
     """Dynamic padding: MS MARCO queries are short and highly variable in
     length, so padding per batch instead of to max_length is a large free
-    speedup."""
+    speedup.
+
+    return_token_type_ids=False because the tokenizer saved with this
+    checkpoint emits them, and DistilBERT has no segment embeddings to feed
+    them to -- passing them through reaches forward() as an unexpected
+    keyword argument.
+    """
     def collate(rows):
         texts, labels = zip(*rows)
         enc = tokenizer(list(texts), padding=True, truncation=True,
-                        max_length=max_length, return_tensors="pt")
+                        max_length=max_length, return_tensors="pt",
+                        return_token_type_ids=False)
         enc["labels"] = torch.tensor(labels, dtype=torch.long)
         return enc
     return collate
@@ -343,7 +350,8 @@ class FineTunedRouter:
         for start in range(0, len(queries), self.batch_size):
             enc = tokenizer(queries[start:start + self.batch_size], padding=True,
                             truncation=True, max_length=self.max_length,
-                            return_tensors="pt").to(self.device)
+                            return_tensors="pt",
+                            return_token_type_ids=False).to(self.device)
             out.append(torch.softmax(model(**enc).float(), dim=1).cpu().numpy())
         return np.vstack(out)
 
