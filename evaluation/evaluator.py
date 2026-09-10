@@ -14,7 +14,7 @@ from routing.oracle_router import OracleRouter
 from routing.confidence_router import ConfidenceRouter
 from retrieval.biencoder_retriever import BiEncoderRetriever
 from retrieval.bm25_retriever import BM25Retriever
-from data.dataset_loader import load_msmarco_qrels
+from data.dataset_loader import load_msmarco_qrels, load_nfcorpus_split
 from data.feature_groups import LABEL2ID, NON_FEATURE_COLUMNS, encode_labels
 from data.label_generator import MSMARCO_DIR
 import random
@@ -284,6 +284,16 @@ class evaluator:
 # judgements. There is no dl21+ here -- TREC DL moved to MS MARCO v2 from
 # 2021, a collection this index doesn't cover.
 EVAL_SETS = {
+    # NFCorpus test: the set the thesis reports on now. The topics come from
+    # the FEATURES parquet, not the labelled one, because feature_router
+    # needs its columns -- so ./features_test.parquet must exist, i.e.
+    # feature_extractor must have been run on labeled_queries_test.parquet.
+    #
+    # Note those topics went through the epsilon filter in label_generator,
+    # so this evaluates on the queries that survived the near-tie band, not
+    # on all 323 test queries.
+    "nfcorpus": ("./features_test.parquet",
+                 lambda: load_nfcorpus_split("test").qrels),
     "dl19": ("./features_dl19.parquet",
              lambda: load_msmarco_qrels(MSMARCO_DIR / "2019qrels-pass.txt", sep=r"\s+")),
     "dl20": ("./features_dl20.parquet",
@@ -316,7 +326,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Evaluate every routing configuration: ranking metrics, "
                     "significance tests, routing accuracy and latency.")
-    parser.add_argument("--sets", nargs="+", default=["dl19", "dl20"], choices=list(EVAL_SETS),
+    parser.add_argument("--sets", nargs="+", default=["nfcorpus"], choices=list(EVAL_SETS),
                         help="evaluation set(s); several are pooled")
     parser.add_argument("--reference", default="feature_router",
                         help="system compared against all the others")
