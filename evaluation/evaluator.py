@@ -8,6 +8,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from routing.feature_router import MODEL_TYPES, FeatureRouter
 from routing.neural_routing import EMBEDDERS, HEADS, NeuralRouter
 from routing.neural_routing_full import FineTunedRouter
+from routing.neural_routing_reg import GapRouter
 from routing.prompt_based_router import PromptBasedRouter
 from routing.oracle_router import OracleRouter
 from routing.confidence_router import ConfidenceRouter
@@ -41,7 +42,7 @@ RRF_K = 60
 class evaluator:
     def __init__(self, router=None, bm25=None, biencoder=None,
                  neuralrouter=None, featurerouter=None, promptrouter=None,
-                 finetunedrouter=None):
+                 finetunedrouter=None, gaprouter=None):
         """
         :param bm25/biencoder: retrievers for the collection under
             evaluation. Default to the MS MARCO indexes; the zero-shot BEIR
@@ -57,6 +58,13 @@ class evaluator:
             trained elsewhere, loaded and applied unchanged -- but its
             artifact is a torch checkpoint rather than a joblib estimator,
             which is the only reason it needs its own parameter.
+        :param gaprouter: the gap-REGRESSION router
+            (routing/neural_routing_reg.py). Same encoder as the fine-tuned
+            classifier; it predicts ndcg_bm25 - ndcg_semantic and diverts
+            when that exceeds its threshold, rather than thresholding a
+            class probability at 0.5. Its decision threshold travels in the
+            checkpoint, so the system evaluated here is the one that was
+            tuned, not an argmax.
         """
         self.biencoder = biencoder or BiEncoderRetriever()
         self.bm25 = bm25 or BM25Retriever()
@@ -66,6 +74,10 @@ class evaluator:
         # Cheap to construct: the checkpoint is only read on first use, the
         # same way PromptBasedRouter defers loading its LLM.
         self.finetunedrouter = finetunedrouter or FineTunedRouter()
+
+        # Same deal: constructing it is cheap, the checkpoint is read on
+        # first use.
+        self.gaprouter = gaprouter or GapRouter()
 
         self.featurerouter = featurerouter or FeatureRouter()
 
@@ -95,6 +107,12 @@ class evaluator:
         # differs, so any difference in the ranking metrics is attributable
         # to the router alone.
         self.finetunedrouter_retriever = self.finetunedrouter.transformer() >> (
+            self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
+        # Identical branches again: neural_router, finetuned_router and
+        # gap_router differ only in how the `route` column is produced, so
+        # the three are directly comparable and the target formulation is
+        # the only thing under test.
+        self.gaprouter_retriever = self.gaprouter.transformer() >> (
             self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
         self.featurerouter_retriever = self.featurerouter.transformer() >> (
             self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
@@ -127,6 +145,7 @@ class evaluator:
             "random": self.random_retriever,
             "neural_router": self.neuralrouter_retriever,
             "finetuned_router": self.finetunedrouter_retriever,
+            "gap_router": self.gaprouter_retriever,
             "feature_router": self.featurerouter_retriever,
             "prompt_router": self.promptrouter_retriever,
             "confidence_router": self.confidencerouter_retriever,
@@ -217,6 +236,8 @@ class evaluator:
             return [LABEL2ID[l] for l in self.neuralrouter.route_batch(queries_df["query"].tolist())]
         if router == "finetuned":
             return [LABEL2ID[l] for l in self.finetunedrouter.route_batch(queries_df["query"].tolist())]
+        if router == "gap":
+            return [LABEL2ID[l] for l in self.gaprouter.route_batch(queries_df["query"].tolist())]
         if router == "prompt":
             # route_batch() always returns one of "semantic"/"bm25", so this
             # lookup can't KeyError.
@@ -272,12 +293,12 @@ EVAL_SETS = {
 # The confidence and prompt routers are opt-in: the first re-runs both
 # retrievers plus two Clarity computations per query, the second loads an
 # LLM. Neither is wanted on every run.
-DEFAULT_SYSTEMS = ["bm25", "biencoder", "rrf", "random",
-                   "neural_router", "finetuned_router", "feature_router", "oracle"]
+DEFAULT_SYSTEMS = ["bm25", "biencoder", "rrf", "random", "neural_router",
+                   "finetuned_router", "gap_router", "feature_router", "oracle"]
 
 # router name in _predict_routes -> system name in the ranking table
 ROUTERS = {"neural": "neural_router", "finetuned": "finetuned_router",
-           "feature": "feature_router",
+           "gap": "gap_router", "feature": "feature_router",
            "confidence": "confidence_router", "prompt": "prompt_router"}
 
 
@@ -320,6 +341,15 @@ def main():
                              "(default: artifacts/finetuned/router_distilbert_e2e.pt). "
                              "If the file is missing the system is skipped instead "
                              "of failing halfway through the experiment")
+    parser.add_argument("--gap-checkpoint", default=None,
+                        help="checkpoint for the gap-regression router "
+                             "(default: artifacts/finetuned/router_gap_reg.pt). "
+                             "Skipped like the one above if the file is missing")
+    parser.add_argument("--gap-threshold", type=float, default=None,
+                        help="override the decision threshold stored in the gap "
+                             "checkpoint: divert to BM25 when the predicted "
+                             "ndcg_bm25 - ndcg_semantic exceeds it. Tune it on a "
+                             "split you do not report on, never on these topics")
     parser.add_argument("--feature-model", default="xgboost", choices=MODEL_TYPES)
     args = parser.parse_args()
 
@@ -328,7 +358,7 @@ def main():
     print(f"{tag}: {len(topics)} topics, {len(qrels)} judgements\n")
 
     systems = list(DEFAULT_SYSTEMS)
-    routers = ["neural", "finetuned", "feature"]
+    routers = ["neural", "finetuned", "gap", "feature"]
     if args.with_confidence_router:
         systems.append("confidence_router")
         routers.append("confidence")
@@ -346,9 +376,20 @@ def main():
         systems.remove("finetuned_router")
         routers.remove("finetuned")
 
+    gaprouter = GapRouter(checkpoint=args.gap_checkpoint, threshold=args.gap_threshold)
+    if not gaprouter.checkpoint.exists():
+        print(f"skipping gap_router: no checkpoint at {gaprouter.checkpoint}\n")
+        systems.remove("gap_router")
+        routers.remove("gap")
+    else:
+        # Printed because it is the single number that defines this system's
+        # operating point, and unlike argmax it is not implicit.
+        print(f"gap_router decision threshold: {gaprouter.threshold:+.4f}\n")
+
     ev = evaluator(
         neuralrouter=NeuralRouter(encoder=args.neural_encoder, head=args.neural_head),
         finetunedrouter=finetunedrouter,
+        gaprouter=gaprouter,
         featurerouter=FeatureRouter(args.feature_model),
         promptrouter=PromptBasedRouter(model_path=args.prompt_model,
                                        tensor_parallel_size=args.prompt_tp))
