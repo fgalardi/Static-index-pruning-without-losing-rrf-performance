@@ -4,7 +4,8 @@ import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from retrieval.biencoder_retriever import BiEncoderRetriever
 from retrieval.bm25_retriever import BM25Retriever
-from data.dataset_loader import load_msmarco_queries, load_msmarco_qrels
+from data.dataset_loader import (load_msmarco_queries, load_msmarco_qrels,
+                                 load_nfcorpus_split)
 from pathlib import Path
 
 
@@ -63,9 +64,15 @@ EPSILON = 0.01
 #             it -- much coarser. Only 43 of its 200 topics are judged; the
 #             valid_qids filter below reduces to those automatically.
 #             Its qrels are TREC-format, i.e. SPACE separated.
+#
+# The msmarco- prefix is deliberate: NFCorpus has splits called train and
+# dev too, and an unprefixed name would silently resolve to whichever dict
+# main() happens to check first.
 SPLITS = {
-    "train": ("queries.train.tsv", "qrels.train.tsv", "\t", "./labeled_queries.parquet"),
-    "dev": ("queries.dev.tsv", "qrels.dev.tsv", "\t", "./labeled_queries_dev.parquet"),
+    "msmarco-train": ("queries.train.tsv", "qrels.train.tsv", "\t",
+                      "./labeled_queries_msmarco.parquet"),
+    "msmarco-dev": ("queries.dev.tsv", "qrels.dev.tsv", "\t",
+                    "./labeled_queries_msmarco_dev.parquet"),
     "dl19": ("msmarco-test2019-queries.tsv.gz", "2019qrels-pass.txt", r"\s+",
              "./labeled_queries_dl19.parquet"),
 }
@@ -79,6 +86,22 @@ SPLITS = {
 # qrels point at documents this index doesn't contain.
 IRDS_SPLITS = {
     "dl20": ("irds:msmarco-passage/trec-dl-2020", "./labeled_queries_dl20.parquet"),
+}
+
+# NFCorpus: the collection the thesis works on now, and the default here.
+#
+# The three splits share ONE corpus and therefore one pair of indexes, so
+# unlike the MS MARCO splits there is nothing collection-specific to pass
+# to generate_labels -- the default retrievers already point at the right
+# indexes.
+#
+# The output names are the ones the routers read by default
+# (neural_routing.py reads ./labeled_queries.parquet, and --dev defaults to
+# ./labeled_queries_dev.parquet), so nothing downstream needs changing.
+NFCORPUS_SPLITS = {
+    "train": "./labeled_queries.parquet",
+    "dev": "./labeled_queries_dev.parquet",
+    "test": "./labeled_queries_test.parquet",
 }
 
 
@@ -105,18 +128,27 @@ def build_irds_split(dataset_id, out_path, epsilon=EPSILON):
     return _label_and_save(ds.get_topics(), ds.get_qrels(), out_path, epsilon)
 
 
+def build_nfcorpus_split(split, out_path, epsilon=EPSILON):
+    topics_df, qrels_df = load_nfcorpus_split(split)
+    return _label_and_save(topics_df, qrels_df, out_path, epsilon)
+
+
 def main():
-    # Optionally restrict to some splits: python data/label_generator.py dl19 dl20
-    names = sys.argv[1:] or list(SPLITS) + list(IRDS_SPLITS)
+    # Optionally restrict to some splits:
+    #   python -m data.label_generator train
+    #   python -m data.label_generator dl19 dl20
+    names = sys.argv[1:] or list(NFCORPUS_SPLITS)
+    known = list(NFCORPUS_SPLITS) + list(SPLITS) + list(IRDS_SPLITS)
     for name in names:
         print(f"\n=== {name} ===")
-        if name in SPLITS:
+        if name in NFCORPUS_SPLITS:
+            build_nfcorpus_split(name, NFCORPUS_SPLITS[name])
+        elif name in SPLITS:
             build_split(*SPLITS[name])
         elif name in IRDS_SPLITS:
             build_irds_split(*IRDS_SPLITS[name])
         else:
-            raise ValueError(f"Unknown split {name!r}; "
-                             f"available: {list(SPLITS) + list(IRDS_SPLITS)}")
+            raise ValueError(f"Unknown split {name!r}; available: {known}")
 
 
 if __name__ == "__main__":
