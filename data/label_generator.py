@@ -50,7 +50,7 @@ def generate_labels(queries_df, qrels_df, epsilon, bm25=None, biencoder=None):
 
 
 MSMARCO_DIR = Path("/data/collections/MSMARCO/passage")
-EPSILON = 0.01
+EPSILON = 0.005
 
 # name -> (queries file, qrels file, qrels separator, output parquet)
 #
