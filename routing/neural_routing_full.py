@@ -1,0 +1,418 @@
+"""
+End-to-end router: DistilBERT unfrozen + MLP head, trained jointly.
+
+The frozen router (neural_routing.py) asks "is the routing signal already
+exposed by a pretrained embedding?". This one asks the strictly weaker
+question "is it learnable from the query text at all?" -- the encoder is
+free to build whatever representation the objective wants. If this still
+collapses onto 'semantic', the representation was never the bottleneck,
+which is a much stronger negative result than the frozen probe alone.
+
+Mean pooling matches what SentenceTransformer did to DistilBERT in the
+frozen setup (it wraps a bare MLM checkpoint with a default MEAN pooling
+layer), so the two routers differ in what is trained, not in how the
+sentence vector is formed.
+
+Nothing here touches neural_routing.py or heads.py: the frozen router keeps
+working exactly as before, and `validation_metrics` is imported from
+heads.py so the gain reported by the two is the same quantity on the same
+scale.
+
+Usage:
+    python -m routing.neural_routing_full --dev ./data/dev_labeled.parquet
+    python -m routing.neural_routing_full --dev ... --trainable-layers 3
+    python -m routing.neural_routing_full --dev ... --max-train 3000 --epochs 15
+"""
+import argparse
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pyterrier as pt
+import torch
+from torch.utils.data import DataLoader, Dataset
+from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from data.feature_groups import ID2LABEL, encode_labels
+# Same gain / precision / recall summary the frozen router prints, so the
+# two routers are read off the same scale.
+from routing.heads import validation_metrics
+
+MODEL_PATH = "./distilbert-router-base"
+CHECKPOINTS_DIR = Path("./artifacts/finetuned")
+
+
+def mean_pool(hidden, attention_mask):
+    """Masked mean over tokens. Padding must not dilute the vector, and a
+    degenerate all-pad row must not divide by zero."""
+    mask = attention_mask.unsqueeze(-1).to(hidden.dtype)
+    return (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
+
+
+class DistilBertRouter(torch.nn.Module):
+    """DistilBERT + mean pooling + the same 1-hidden-layer MLP the frozen
+    router uses, but trained end to end: gradients from the cross-entropy
+    reach both the head and the six transformer blocks."""
+
+    def __init__(self, model_path=MODEL_PATH, hidden_dim=256, dropout=0.1):
+        super().__init__()
+        self.encoder = AutoModel.from_pretrained(model_path)
+        # DistilBertConfig exposes hidden_size as an alias of .dim
+        dim = self.encoder.config.hidden_size
+        self.head = torch.nn.Sequential(
+            torch.nn.Linear(dim, hidden_dim),
+            torch.nn.ReLU(),
+            torch.nn.Dropout(dropout),
+            torch.nn.Linear(hidden_dim, 2),
+        )
+
+    def forward(self, input_ids, attention_mask):
+        out = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
+        return self.head(mean_pool(out.last_hidden_state, attention_mask))
+
+    def freeze_encoder_below(self, n_trainable_layers):
+        """Partial fine-tuning: keep only the top N transformer blocks
+        trainable.
+
+        With labels as noisy as these, a fully unfrozen 66M-parameter
+        encoder has ample capacity to memorise the noise; unfreezing 2-3
+        blocks gets most of the adaptation at a fraction of that risk.
+        Comparing the two is informative in itself: if the fully unfrozen
+        run does not beat the partial one, the extra capacity was only
+        fitting noise.
+
+        n_trainable_layers=None leaves the whole encoder trainable;
+        n_trainable_layers=0 freezes it entirely, which reproduces the
+        frozen probe (useful as a sanity check that this file and
+        neural_routing.py agree).
+        """
+        if n_trainable_layers is None:
+            return
+        for p in self.encoder.parameters():
+            p.requires_grad = False
+        if n_trainable_layers > 0:
+            for block in self.encoder.transformer.layer[-n_trainable_layers:]:
+                for p in block.parameters():
+                    p.requires_grad = True
+
+
+class QueryDataset(Dataset):
+    """Holds raw strings; tokenisation happens in the collate function so
+    each batch is padded to its own longest query rather than to a global
+    maximum."""
+
+    def __init__(self, queries, labels):
+        self.queries = [str(q) for q in queries]
+        self.labels = np.asarray(labels).astype(np.int64)
+
+    def __len__(self):
+        return len(self.queries)
+
+    def __getitem__(self, i):
+        return self.queries[i], self.labels[i]
+
+
+def make_collate(tokenizer, max_length=32):
+    """Dynamic padding: MS MARCO queries are short and highly variable in
+    length, so padding per batch instead of to max_length is a large free
+    speedup."""
+    def collate(rows):
+        texts, labels = zip(*rows)
+        enc = tokenizer(list(texts), padding=True, truncation=True,
+                        max_length=max_length, return_tensors="pt")
+        enc["labels"] = torch.tensor(labels, dtype=torch.long)
+        return enc
+    return collate
+
+
+@torch.no_grad()
+def evaluate(model, loader, loss_fn, device, eval_gap=None):
+    """Validation pass. Returns (mean loss, validation_metrics dict)."""
+    model.eval()
+    total_loss, n = 0.0, 0
+    preds, y_true = [], []
+    for batch in loader:
+        labels = batch.pop("labels").to(device)
+        batch = {k: v.to(device) for k, v in batch.items()}
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
+            logits = model(**batch)
+        logits = logits.float()
+        total_loss += loss_fn(logits, labels).item() * len(labels)
+        n += len(labels)
+        preds.append(logits.argmax(dim=1).cpu().numpy())
+        y_true.append(labels.cpu().numpy())
+    preds, y_true = np.concatenate(preds), np.concatenate(y_true)
+    return total_loss / max(n, 1), validation_metrics(preds, y_true, eval_gap)
+
+
+def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
+          encoder_lr=2e-5, head_lr=1e-3, hidden_dim=256, dropout=0.1,
+          max_length=32, patience=5, eval_every=500, warmup_ratio=0.06,
+          class_weight=True, trainable_layers=None, out_path=None, seed=42,
+          verbose=True):
+    """
+    Fits the whole network, saves a torch checkpoint, and writes the
+    per-validation history next to it as <checkpoint stem>_history.csv so
+    the curves can be plotted after the run instead of being scrolled past
+    in the terminal. The same rows are returned as a DataFrame.
+
+    :param eval_df: labelled queries for early stopping. Not optional here:
+        with the encoder unfrozen there is far more to overfit than in the
+        frozen setup, and with noisy labels a held-out set is the only
+        guard. If it carries ndcg_bm25 / ndcg_semantic the routing gain is
+        reported alongside the loss -- reported only, never selected on:
+        the gain is a high-variance statistic and picking the best of many
+        evaluations on it mostly picks the lucky one.
+    """
+    torch.manual_seed(seed)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    model = DistilBertRouter(model_path, hidden_dim, dropout).to(device)
+    model.freeze_encoder_below(trainable_layers)
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"training {trainable / 1e6:.1f}M parameters on {device}")
+
+    y_train = encode_labels(train_df["label"]).to_numpy()
+    y_val = encode_labels(eval_df["label"]).to_numpy()
+    collate = make_collate(tokenizer, max_length)
+    train_loader = DataLoader(QueryDataset(train_df["query"], y_train),
+                              batch_size=batch_size, shuffle=True,
+                              collate_fn=collate, num_workers=4,
+                              drop_last=len(train_df) > batch_size)
+    val_loader = DataLoader(QueryDataset(eval_df["query"], y_val),
+                            batch_size=256, shuffle=False, collate_fn=collate)
+
+    eval_gap = None
+    if {"ndcg_bm25", "ndcg_semantic"} <= set(eval_df.columns):
+        eval_gap = (eval_df["ndcg_bm25"] - eval_df["ndcg_semantic"]).to_numpy()
+    else:
+        print("the eval set has no ndcg_bm25 / ndcg_semantic columns, "
+              "so the routing gain cannot be reported")
+
+    # Unweighted cross-entropy on a skewed set rewards exactly the collapse
+    # onto the majority class the frozen router already shows, and an
+    # unfrozen encoder collapses faster, not slower. Same formula as
+    # sklearn's class_weight="balanced".
+    weight = None
+    if class_weight:
+        counts = np.bincount(y_train, minlength=2)
+        weight = torch.tensor(counts.sum() / (2 * np.maximum(counts, 1)),
+                              dtype=torch.float32, device=device)
+        print(f"class weights: bm25={weight[0]:.3f} semantic={weight[1]:.3f}")
+    loss_fn = torch.nn.CrossEntropyLoss(weight=weight)
+
+    # Two learning rates: the pretrained encoder needs small steps not to
+    # wash out its pretraining, the randomly-initialised head needs large
+    # ones. A single lr helps neither.
+    param_groups = []
+    enc_params = [p for p in model.encoder.parameters() if p.requires_grad]
+    if enc_params:
+        param_groups.append({"params": enc_params, "lr": encoder_lr})
+    param_groups.append({"params": model.head.parameters(), "lr": head_lr})
+    optimizer = torch.optim.AdamW(param_groups, weight_decay=0.01)
+
+    total_steps = max(len(train_loader) * epochs, 1)
+    scheduler = get_linear_schedule_with_warmup(
+        optimizer, int(total_steps * warmup_ratio), total_steps)
+
+    best_loss, best_state, bad_evals, step = float("inf"), None, 0, 0
+    out_path = Path(out_path or CHECKPOINTS_DIR / "router_distilbert_e2e.pt")
+    # One row per validation. Kept in memory and dumped at the end, so a run
+    # that is killed halfway loses the curves -- acceptable, since the rows
+    # are also printed as they are produced.
+    history = []
+    stop = False
+    for epoch in range(epochs):
+        for batch in train_loader:
+            model.train()
+            labels = batch.pop("labels").to(device)
+            batch = {k: v.to(device) for k, v in batch.items()}
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16,
+                                enabled=device == "cuda"):
+                logits = model(**batch)
+            loss = loss_fn(logits.float(), labels)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            scheduler.step()
+            step += 1
+
+            # One epoch is thousands of steps on the full training set, so
+            # per-epoch validation would leave only a handful of checkpoints
+            # to choose from and no usable early stopping.
+            if step % eval_every == 0:
+                val_loss, stats = evaluate(model, val_loader, loss_fn,
+                                           device, eval_gap)
+                history.append({"step": step, "epoch": epoch + 1,
+                                "val_loss": val_loss, **stats})
+                if verbose:
+                    print(f"  step {step:6d}  val_loss {val_loss:.4f}  "
+                          f"acc {stats['accuracy']:.3f}  routed {stats['routed']:>5}  "
+                          f"P(bm25) {stats['precision_bm25']:.3f}  "
+                          f"R(bm25) {stats['recall_bm25']:.3f}  "
+                          f"gain {stats['gain']:+.4f}", flush=True)
+                if val_loss < best_loss - 1e-4:
+                    best_loss, bad_evals = val_loss, 0
+                    best_state = {k: v.detach().cpu().clone()
+                                  for k, v in model.state_dict().items()}
+                else:
+                    bad_evals += 1
+                    if bad_evals >= patience:
+                        if verbose:
+                            print(f"  early stop at step {step}", flush=True)
+                        stop = True
+                        break
+        if stop:
+            break
+
+    # A run shorter than eval_every steps never validated; keep its final
+    # state rather than saving nothing.
+    if best_state is None:
+        val_loss, stats = evaluate(model, val_loader, loss_fn, device, eval_gap)
+        history.append({"step": step, "epoch": epochs, "val_loss": val_loss,
+                        **stats})
+        print(f"  final  val_loss {val_loss:.4f}  acc {stats['accuracy']:.3f}  "
+              f"routed {stats['routed']}  gain {stats['gain']:+.4f}", flush=True)
+    else:
+        model.load_state_dict(best_state)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+                "model_path": model_path, "hidden_dim": hidden_dim,
+                "dropout": dropout, "max_length": max_length}, out_path)
+    print(f"checkpoint saved to {out_path}")
+
+    # with_name rather than with_suffix: the checkpoint stem may itself
+    # contain dots, and with_suffix would eat the last one.
+    history_df = pd.DataFrame(history)
+    history_path = out_path.with_name(out_path.stem + "_history.csv")
+    history_df.to_csv(history_path, index=False)
+    print(f"history saved to {history_path}")
+    return model, history_df
+
+
+class FineTunedRouter:
+    """
+    Inference wrapper exposing the same outer API as NeuralRouter
+    (predict_proba / predict / route_batch / transformer), so evaluator.py
+    and the confidence-gated variants take it without changes.
+
+    The joblib artifact is gone: there is no sklearn-shaped estimator to
+    pickle any more, so the weights are a torch checkpoint. Anything that
+    does joblib.load on a router path needs the branch for this.
+    """
+
+    def __init__(self, checkpoint=None, batch_size=256):
+        self.checkpoint = Path(checkpoint
+                               or CHECKPOINTS_DIR / "router_distilbert_e2e.pt")
+        self.batch_size = batch_size
+        # Stated rather than inferred, exactly as TorchMLPHead does, so a
+        # single-class batch still yields a two-column predict_proba.
+        self.classes_ = np.array([0, 1])
+        self._model = None
+        self._tokenizer = None
+        self.max_length = 32
+
+    @property
+    def device(self):
+        return "cuda" if torch.cuda.is_available() else "cpu"
+
+    def _load(self):
+        if self._model is None:
+            ckpt = torch.load(self.checkpoint, map_location="cpu")
+            self._model = DistilBertRouter(ckpt["model_path"], ckpt["hidden_dim"],
+                                           ckpt["dropout"])
+            self._model.load_state_dict(ckpt["state_dict"])
+            self._model.to(self.device).eval()
+            self._tokenizer = AutoTokenizer.from_pretrained(ckpt["model_path"])
+            self.max_length = ckpt["max_length"]
+        return self._model, self._tokenizer
+
+    @torch.no_grad()
+    def predict_proba(self, queries):
+        """(n, 2), the shape sklearn's classifiers return. Column 1 is
+        P(semantic)."""
+        model, tokenizer = self._load()
+        queries = [str(q) for q in queries]
+        out = []
+        for start in range(0, len(queries), self.batch_size):
+            enc = tokenizer(queries[start:start + self.batch_size], padding=True,
+                            truncation=True, max_length=self.max_length,
+                            return_tensors="pt").to(self.device)
+            out.append(torch.softmax(model(**enc).float(), dim=1).cpu().numpy())
+        return np.vstack(out)
+
+    def predict(self, queries):
+        return self.classes_[self.predict_proba(queries).argmax(axis=1)]
+
+    def route_batch(self, queries):
+        return [ID2LABEL[int(p)] for p in self.predict(queries)]
+
+    def transformer(self):
+        return pt.apply.generic(
+            lambda df: df.assign(route=self.route_batch(df["query"].tolist()))
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Fine-tune DistilBERT end-to-end as a query router")
+    parser.add_argument("--dev", required=True,
+                        help="labelled queries parquet to validate on. Required: "
+                             "with the encoder unfrozen there is far more to overfit "
+                             "than in the frozen setup")
+    parser.add_argument("--train", default="./labeled_queries.parquet")
+    parser.add_argument("--model-path", default=MODEL_PATH)
+    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--encoder-lr", type=float, default=2e-5)
+    parser.add_argument("--head-lr", type=float, default=1e-3)
+    parser.add_argument("--hidden-dim", type=int, default=256)
+    parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--max-length", type=int, default=32)
+    parser.add_argument("--eval-every", type=int, default=500,
+                        help="validation interval in optimiser steps. On a small "
+                             "training set lower it, or it never fires")
+    parser.add_argument("--patience", type=int, default=5,
+                        help="validations without improvement before stopping")
+    parser.add_argument("--warmup-ratio", type=float, default=0.06)
+    parser.add_argument("--trainable-layers", type=int, default=None,
+                        help="unfreeze only the top N transformer blocks "
+                             "(default: the whole encoder; 0 freezes it entirely)")
+    parser.add_argument("--max-train", type=int, default=None,
+                        help="subsample the training set to N queries. Useful as a "
+                             "smoke test; as a real run it makes a collapse "
+                             "uninterpretable, since too little data and no signal "
+                             "look identical")
+    parser.add_argument("--no-class-weight", action="store_true",
+                        help="disable the balanced class weights")
+    parser.add_argument("--seed", type=int, default=42,
+                        help="fine-tuning on small sets is seed-sensitive; report "
+                             "several seeds rather than one")
+    parser.add_argument("--out", default=None)
+    args = parser.parse_args()
+
+    train_df = pd.read_parquet(args.train)
+    if args.max_train and args.max_train < len(train_df):
+        train_df = train_df.sample(n=args.max_train, random_state=args.seed)
+        print(f"subsampled the training set to {len(train_df)} queries")
+    eval_df = pd.read_parquet(args.dev)
+    print(f"train {len(train_df)} / dev {len(eval_df)} queries")
+
+    train(train_df, eval_df, model_path=args.model_path, epochs=args.epochs,
+          batch_size=args.batch_size, encoder_lr=args.encoder_lr,
+          head_lr=args.head_lr, hidden_dim=args.hidden_dim, dropout=args.dropout,
+          max_length=args.max_length, patience=args.patience,
+          eval_every=args.eval_every, warmup_ratio=args.warmup_ratio,
+          class_weight=not args.no_class_weight,
+          trainable_layers=args.trainable_layers, out_path=args.out,
+          seed=args.seed)
+
+
+if __name__ == "__main__":
+    main()

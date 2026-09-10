@@ -49,7 +49,7 @@ The evaluation splits are labelled the same way but the judgements behind them
 are of a different quality: TREC DL'19 and DL'20 contribute 43 and 54 judged
 topics, deeply pooled and graded, of which **87 survive the near-tie filter**.
 MS MARCO train, by contrast, has about one judged passage per query — the
-consequences of that are measured in section 5.
+consequences of that are measured in section 6.
 
 ### 1.3 Query features
 
@@ -139,12 +139,94 @@ evidence, not evidence of equivalence.
 
 ### Routing decision
 
-| Router | macro-F1 | F1(sem) | accuracy | ms/query |
-|---|---|---|---|---|
-| neural_router | 0.481 | 0.761 | 0.632 | 0.057 |
-| feature_router | 0.498 | 0.734 | 0.609 | 0.025 |
+| Router | accuracy | ms/query |
+|---|---|---|
+| neural_router | 0.632 | 0.057 |
+| feature_router | 0.609 | 0.025 |
 
-## 3. Leave-one-group-out ablation
+Rows are the true class, columns the predicted one. Reading down a column gives
+precision, across a row gives recall.
+
+**neural_router** — 8 of the 87 topics diverted to BM25, 4 of them correctly
+(precision 0.500, recall 0.125).
+
+| | pred bm25 | pred semantic | total |
+|---|---|---|---|
+| true bm25 | 4 | 28 | 32 |
+| true semantic | 4 | 51 | 55 |
+| total | 8 | 79 | 87 |
+
+**feature_router** — 14 of the 87 topics diverted to BM25, 6 of them correctly
+(precision 0.429, recall 0.188).
+
+| | pred bm25 | pred semantic | total |
+|---|---|---|---|
+| true bm25 | 6 | 26 | 32 |
+| true semantic | 8 | 47 | 55 |
+| total | 14 | 73 | 87 |
+
+## 3. DL'19 + DL'20, balanced training set (87 topics)
+
+The same selection rule and the same 3,000 queries' worth of training, drawn
+50/50 instead of at the natural prior (1,500 bm25 / 1,500 semantic). Features,
+encoder, head, hyper-parameters and evaluation are identical to section 2.
+
+| System | nDCG@10 | MRR | MAP@100 |
+|---|---|---|---|
+| oracle | 0.6821 | 0.9118 | 0.4238 |
+| rrf | 0.5780 | 0.8597 | 0.3687 |
+| biencoder | 0.5743 | 0.7711 | 0.3625 |
+| neural_router | 0.5532 | 0.8047 | 0.3679 |
+| feature_router | 0.5394 | 0.7979 | 0.3298 |
+| random | 0.4894 | 0.7450 | 0.2743 |
+| bm25 | 0.4614 | 0.7875 | 0.2817 |
+
+### Significance vs neural_router (α = 0.05)
+
+| vs | nDCG@10 Δ | p | MAP@100 Δ | p | MRR Δ | p |
+|---|---|---|---|---|---|---|
+| bm25 | +0.0918 | **0.0020** | +0.0862 | **0.0013** | +0.0172 | 0.647 |
+| random | +0.0638 | 0.051 | +0.0937 | **0.00050** | +0.0598 | 0.083 |
+| biencoder | −0.0211 | 0.293 | +0.0054 | 0.939 | +0.0336 | 0.298 |
+| rrf | −0.0248 | 0.534 | −0.0008 | 0.963 † | −0.0550 | **0.028** |
+| feature_router | +0.0138 | 0.513 | +0.0382 | 0.191 | +0.0068 | 0.878 |
+
+### Routing decision
+
+| Router | accuracy | ms/query |
+|---|---|---|
+| neural_router | 0.563 | 0.061 |
+| feature_router | 0.517 | 0.028 |
+
+**neural_router** — 34 of the 87 topics diverted to BM25, 14 of them correctly
+(precision 0.412, recall 0.438).
+
+| | pred bm25 | pred semantic | total |
+|---|---|---|---|
+| true bm25 | 14 | 18 | 32 |
+| true semantic | 20 | 35 | 55 |
+| total | 34 | 53 | 87 |
+
+**feature_router** — 32 of the 87 topics diverted to BM25, 11 of them correctly
+(precision 0.344, recall 0.344).
+
+| | pred bm25 | pred semantic | total |
+|---|---|---|---|
+| true bm25 | 11 | 21 | 32 |
+| true semantic | 21 | 34 | 55 |
+| total | 32 | 55 | 87 |
+
+Balancing multiplies the diverted queries — from 8 to 34 for the neural router,
+from 14 to 32 for the feature router — while pushing precision on the bm25
+class below 0.5 in both cases. Since a diverted query contributes its own nDCG
+difference, positive when the diversion was right and negative when it was
+wrong, diverting more at a precision under one half subtracts rather than adds:
+both routers end up below the biencoder on nDCG@10 and MAP@100. MRR is the
+exception, and moves the other way for the same reason — BM25 has the higher
+MRR of the two retrievers here (0.7875 vs 0.7711), so sending it more queries
+helps the one metric it is strong on.
+
+## 4. Leave-one-group-out ablation
 
 Baseline, all 32 features: F1 = 0.8254
 
@@ -164,7 +246,7 @@ variance, Clarity, NQC, PRF-IDF — so they are only available once a retrieval
 has been run. Every other group has a contribution at or below zero: dropping
 it leaves the classifier no worse.
 
-## 4. BEIR zero-shot
+## 5. BEIR zero-shot
 
 Full test sets, no labels, no ε filter. `arguana` and `scidocs` not run.
 
@@ -204,7 +286,7 @@ Full test sets, no labels, no ε filter. `arguana` and `scidocs` not run.
 | scifact | −0.0219 | −0.0165 | +0.0003 | +0.0054 |
 | trec-covid | −0.0622 | −0.0450 | −0.0529 | +0.0148 |
 
-## 5. Unjudged near-duplicates in the training qrels
+## 6. Unjudged near-duplicates in the training qrels
 
 MS MARCO train carries about one judged passage per query. When the collection
 holds a second passage saying the same thing and nobody judged it, a retriever
@@ -239,7 +321,7 @@ All figures are a **lower bound**: only duplicates the retrievers actually
 returned inside the top 10 are visible here, and only those can affect an
 nDCG@10 label anyway.
 
-### 5.1 Incidence, at two operating points
+### 6.1 Incidence, at two operating points
 
 | | strict (cos ≥ 0.90, containment ≥ 0.70) | loose (cos ≥ 0.80, containment ≥ 0.50) |
 |---|---|---|
@@ -249,7 +331,7 @@ nDCG@10 label anyway.
 | … for the dense retriever | 13.7% | 23.1% |
 | mean near-duplicates per query | 0.451 | 0.924 |
 
-### 5.2 Effect on the labels
+### 6.2 Effect on the labels
 
 | | strict | loose |
 |---|---|---|
