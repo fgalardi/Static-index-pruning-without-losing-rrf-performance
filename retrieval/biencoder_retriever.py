@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from data.dataset_loader import load_msmarco_corpus
+from data.dataset_loader import load_nfcorpus_corpus
 
 
 class BiEncoderRetriever:
@@ -27,10 +27,10 @@ class BiEncoderRetriever:
    
 # retrieval con FAISS HNSW
     def retriever(self,num_results):
-        #return self.model.query_encoder() >> self.index.retriever(num_results=num_results)
+        return self.model.query_encoder() >> self.index.retriever(num_results=num_results)
 
 # da usare in ambiente linux con wsl
-        return self.model.query_encoder() >> self.index.faiss_hnsw_retriever(num_results=num_results)
+        #return self.model.query_encoder() >> self.index.faiss_hnsw_retriever(num_results=num_results)
 
     def transformer(self,num_results):
         retriever = self.retriever(num_results)
@@ -40,8 +40,7 @@ class BiEncoderRetriever:
 
 def main():
     biencoder = BiEncoderRetriever()
-    path = Path("/data/collections/MSMARCO/passage/collection.tsv")
-    corpus = load_msmarco_corpus(path)
+    corpus = load_nfcorpus_corpus()
     biencoder.build_index(corpus)
 
 if __name__ == "__main__":

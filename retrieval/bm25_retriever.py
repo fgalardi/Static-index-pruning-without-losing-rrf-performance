@@ -3,7 +3,7 @@ import pyterrier as pt
 import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from data.dataset_loader import load_msmarco_corpus
+from data.dataset_loader import load_nfcorpus_corpus
 
 # Queries are put through pt.rewrite.tokenise() before retrieval, i.e.
 # Terrier's OWN tokeniser -- the one that built the index. That guarantees
@@ -53,8 +53,7 @@ class BM25Retriever:
     
 def main():
     bm25 = BM25Retriever()
-    path = Path("/data/collections/MSMARCO/passage/collection.tsv")
-    corpus = load_msmarco_corpus(path)
+    corpus = load_nfcorpus_corpus()
     bm25.build_index(corpus)
 
 if __name__ == "__main__":
