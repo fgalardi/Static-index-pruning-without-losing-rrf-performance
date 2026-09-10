@@ -7,6 +7,7 @@ import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from routing.feature_router import MODEL_TYPES, FeatureRouter
 from routing.neural_routing import EMBEDDERS, HEADS, NeuralRouter
+from routing.neural_routing_full import FineTunedRouter
 from routing.prompt_based_router import PromptBasedRouter
 from routing.oracle_router import OracleRouter
 from routing.confidence_router import ConfidenceRouter
@@ -39,7 +40,8 @@ RRF_K = 60
 
 class evaluator:
     def __init__(self, router=None, bm25=None, biencoder=None,
-                 neuralrouter=None, featurerouter=None, promptrouter=None):
+                 neuralrouter=None, featurerouter=None, promptrouter=None,
+                 finetunedrouter=None):
         """
         :param bm25/biencoder: retrievers for the collection under
             evaluation. Default to the MS MARCO indexes; the zero-shot BEIR
@@ -50,11 +52,20 @@ class evaluator:
             artifacts/. Note the routers themselves are never re-fitted
             here: they load models trained on MS MARCO and are applied
             unchanged, which is what makes the BEIR runs zero-shot.
+        :param finetunedrouter: the end-to-end fine-tuned DistilBERT router
+            (routing/neural_routing_full.py). Same contract as the others --
+            trained elsewhere, loaded and applied unchanged -- but its
+            artifact is a torch checkpoint rather than a joblib estimator,
+            which is the only reason it needs its own parameter.
         """
         self.biencoder = biencoder or BiEncoderRetriever()
         self.bm25 = bm25 or BM25Retriever()
 
         self.neuralrouter = neuralrouter or NeuralRouter()
+
+        # Cheap to construct: the checkpoint is only read on first use, the
+        # same way PromptBasedRouter defers loading its LLM.
+        self.finetunedrouter = finetunedrouter or FineTunedRouter()
 
         self.featurerouter = featurerouter or FeatureRouter()
 
@@ -79,6 +90,11 @@ class evaluator:
             lambda df: self.bm25_retriever(df) if random.random() < 0.5 else self.biencoder_retriever(df)
         )
         self.neuralrouter_retriever = self.neuralrouter.transformer() >> (
+            self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
+        # Structurally identical to neural_router: only the routing decision
+        # differs, so any difference in the ranking metrics is attributable
+        # to the router alone.
+        self.finetunedrouter_retriever = self.finetunedrouter.transformer() >> (
             self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
         self.featurerouter_retriever = self.featurerouter.transformer() >> (
             self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
@@ -110,6 +126,7 @@ class evaluator:
         return {
             "random": self.random_retriever,
             "neural_router": self.neuralrouter_retriever,
+            "finetuned_router": self.finetunedrouter_retriever,
             "feature_router": self.featurerouter_retriever,
             "prompt_router": self.promptrouter_retriever,
             "confidence_router": self.confidencerouter_retriever,
@@ -198,6 +215,8 @@ class evaluator:
         """Router predictions as 0/1 ints, whichever router is asked for."""
         if router == "neural":
             return [LABEL2ID[l] for l in self.neuralrouter.route_batch(queries_df["query"].tolist())]
+        if router == "finetuned":
+            return [LABEL2ID[l] for l in self.finetunedrouter.route_batch(queries_df["query"].tolist())]
         if router == "prompt":
             # route_batch() always returns one of "semantic"/"bm25", so this
             # lookup can't KeyError.
@@ -254,10 +273,11 @@ EVAL_SETS = {
 # retrievers plus two Clarity computations per query, the second loads an
 # LLM. Neither is wanted on every run.
 DEFAULT_SYSTEMS = ["bm25", "biencoder", "rrf", "random",
-                   "neural_router", "feature_router", "oracle"]
+                   "neural_router", "finetuned_router", "feature_router", "oracle"]
 
 # router name in _predict_routes -> system name in the ranking table
-ROUTERS = {"neural": "neural_router", "feature": "feature_router",
+ROUTERS = {"neural": "neural_router", "finetuned": "finetuned_router",
+           "feature": "feature_router",
            "confidence": "confidence_router", "prompt": "prompt_router"}
 
 
@@ -295,6 +315,11 @@ def main():
     # is keyed by the combination.
     parser.add_argument("--neural-encoder", default="minilm", choices=list(EMBEDDERS))
     parser.add_argument("--neural-head", default="logreg", choices=HEADS)
+    parser.add_argument("--finetuned-checkpoint", default=None,
+                        help="checkpoint for the end-to-end fine-tuned router "
+                             "(default: artifacts/finetuned/router_distilbert_e2e.pt). "
+                             "If the file is missing the system is skipped instead "
+                             "of failing halfway through the experiment")
     parser.add_argument("--feature-model", default="xgboost", choices=MODEL_TYPES)
     args = parser.parse_args()
 
@@ -303,7 +328,7 @@ def main():
     print(f"{tag}: {len(topics)} topics, {len(qrels)} judgements\n")
 
     systems = list(DEFAULT_SYSTEMS)
-    routers = ["neural", "feature"]
+    routers = ["neural", "finetuned", "feature"]
     if args.with_confidence_router:
         systems.append("confidence_router")
         routers.append("confidence")
@@ -311,8 +336,19 @@ def main():
         systems.append("prompt_router")
         routers.append("prompt")
 
+    # Checked up front rather than lazily: the checkpoint is only read on
+    # first use, so a missing one would otherwise surface inside
+    # pt.Experiment, after the slow retrieval systems have already run.
+    finetunedrouter = FineTunedRouter(checkpoint=args.finetuned_checkpoint)
+    if not finetunedrouter.checkpoint.exists():
+        print(f"skipping finetuned_router: no checkpoint at "
+              f"{finetunedrouter.checkpoint}\n")
+        systems.remove("finetuned_router")
+        routers.remove("finetuned")
+
     ev = evaluator(
         neuralrouter=NeuralRouter(encoder=args.neural_encoder, head=args.neural_head),
+        finetunedrouter=finetunedrouter,
         featurerouter=FeatureRouter(args.feature_model),
         promptrouter=PromptBasedRouter(model_path=args.prompt_model,
                                        tensor_parallel_size=args.prompt_tp))
