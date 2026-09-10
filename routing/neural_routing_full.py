@@ -157,7 +157,7 @@ def evaluate(model, loader, loss_fn, device, eval_gap=None):
 
 def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
           encoder_lr=2e-5, head_lr=1e-3, hidden_dim=256, dropout=0.1,
-          max_length=32, patience=5, eval_every=500, warmup_ratio=0.06,
+          max_length=32, eval_every=500, warmup_ratio=0.06,
           class_weight=True, trainable_layers=None, out_path=None, seed=42,
           verbose=True):
     """
@@ -166,13 +166,18 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     the curves can be plotted after the run instead of being scrolled past
     in the terminal. The same rows are returned as a DataFrame.
 
-    :param eval_df: labelled queries for early stopping. Not optional here:
-        with the encoder unfrozen there is far more to overfit than in the
-        frozen setup, and with noisy labels a held-out set is the only
-        guard. If it carries ndcg_bm25 / ndcg_semantic the routing gain is
-        reported alongside the loss -- reported only, never selected on:
-        the gain is a high-variance statistic and picking the best of many
-        evaluations on it mostly picks the lucky one.
+    :param eval_df: labelled queries used to pick the checkpoint. Not
+        optional here: with the encoder unfrozen there is far more to
+        overfit than in the frozen setup, and with noisy labels a held-out
+        set is the only guard. If it carries ndcg_bm25 / ndcg_semantic the
+        routing gain is reported alongside the loss -- reported only, never
+        selected on: the gain is a high-variance statistic and picking the
+        best of many evaluations on it mostly picks the lucky one.
+
+    There is no early stopping: the run always completes `epochs` epochs.
+    The validations decide which state is kept, never when to stop, so the
+    training curve is always complete and two configurations are directly
+    comparable over the same step grid.
     """
     torch.manual_seed(seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -226,13 +231,12 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     scheduler = get_linear_schedule_with_warmup(
         optimizer, int(total_steps * warmup_ratio), total_steps)
 
-    best_loss, best_state, bad_evals, step = float("inf"), None, 0, 0
+    best_loss, best_state, step = float("inf"), None, 0
     out_path = Path(out_path or CHECKPOINTS_DIR / "router_distilbert_e2e.pt")
     # One row per validation. Kept in memory and dumped at the end, so a run
     # that is killed halfway loses the curves -- acceptable, since the rows
     # are also printed as they are produced.
     history = []
-    stop = False
     for epoch in range(epochs):
         for batch in train_loader:
             model.train()
@@ -251,7 +255,7 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
 
             # One epoch is thousands of steps on the full training set, so
             # per-epoch validation would leave only a handful of checkpoints
-            # to choose from and no usable early stopping.
+            # to choose from.
             if step % eval_every == 0:
                 val_loss, stats = evaluate(model, val_loader, loss_fn,
                                            device, eval_gap)
@@ -263,19 +267,15 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
                           f"P(bm25) {stats['precision_bm25']:.3f}  "
                           f"R(bm25) {stats['recall_bm25']:.3f}  "
                           f"gain {stats['gain']:+.4f}", flush=True)
+                # Checkpoint selection only: training always runs to the end
+                # of the requested epochs. Two configurations then produce
+                # curves of the same length over the same step grid, which
+                # is what makes them comparable -- a run truncated early
+                # would have to be compared against a longer one.
                 if val_loss < best_loss - 1e-4:
-                    best_loss, bad_evals = val_loss, 0
+                    best_loss = val_loss
                     best_state = {k: v.detach().cpu().clone()
                                   for k, v in model.state_dict().items()}
-                else:
-                    bad_evals += 1
-                    if bad_evals >= patience:
-                        if verbose:
-                            print(f"  early stop at step {step}", flush=True)
-                        stop = True
-                        break
-        if stop:
-            break
 
     # A run shorter than eval_every steps never validated; keep its final
     # state rather than saving nothing.
@@ -385,9 +385,8 @@ def main():
     parser.add_argument("--max-length", type=int, default=32)
     parser.add_argument("--eval-every", type=int, default=500,
                         help="validation interval in optimiser steps. On a small "
-                             "training set lower it, or it never fires")
-    parser.add_argument("--patience", type=int, default=5,
-                        help="validations without improvement before stopping")
+                             "training set lower it, or it never fires. Validations "
+                             "only select the checkpoint; they never stop the run")
     parser.add_argument("--warmup-ratio", type=float, default=0.06)
     parser.add_argument("--trainable-layers", type=int, default=None,
                         help="unfreeze only the top N transformer blocks "
@@ -415,7 +414,7 @@ def main():
     train(train_df, eval_df, model_path=args.model_path, epochs=args.epochs,
           batch_size=args.batch_size, encoder_lr=args.encoder_lr,
           head_lr=args.head_lr, hidden_dim=args.hidden_dim, dropout=args.dropout,
-          max_length=args.max_length, patience=args.patience,
+          max_length=args.max_length,
           eval_every=args.eval_every, warmup_ratio=args.warmup_ratio,
           class_weight=not args.no_class_weight,
           trainable_layers=args.trainable_layers, out_path=args.out,
