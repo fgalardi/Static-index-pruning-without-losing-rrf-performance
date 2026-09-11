@@ -103,6 +103,14 @@ class FeatureRouter:
 def main():
     parser = argparse.ArgumentParser(description="Train the feature-based query router")
     parser.add_argument("--model", default="xgboost", choices=MODEL_TYPES)
+    # This router weights nothing, so an exact tie enters at full weight
+    # with a label decided by a tie-breaking convention rather than by the
+    # data. It therefore wants a features file built from labels generated
+    # WITH an epsilon filter, unlike the gap regressor, which wants the
+    # ties. Hence the flag: the two formulations train on different files
+    # and are compared on the same test set.
+    parser.add_argument("--features", default="./features.parquet",
+                        help="features parquet to fit on")
     args = parser.parse_args()
 
     # Fits on the whole feature set and reports nothing: evaluation belongs
@@ -110,7 +118,8 @@ def main():
     # queries. The previous held-out split here was drawn from the training
     # pool, while the neural router reported on dev -- two different sets,
     # whose numbers looked comparable but weren't.
-    features_df = pd.read_parquet("./features.parquet")
+    features_df = pd.read_parquet(args.features)
+    print(f"fitting on {args.features}: {len(features_df)} queries")
 
     X = features_df[feature_columns(features_df)]
     y = encode_labels(features_df["label"])

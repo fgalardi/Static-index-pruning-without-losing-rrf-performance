@@ -185,6 +185,13 @@ def main():
                         help="frozen sentence embedder (default: minilm)")
     parser.add_argument("--head", default="logreg", choices=HEADS,
                         help="classification head on top of the embeddings")
+    # With --loss bce an exact tie is a full-weight example whose label is
+    # a tie-breaking convention, so this router wants labels generated WITH
+    # an epsilon filter. With --loss weighted the ties carry weight zero and
+    # either file works. The gap regressor wants the opposite, hence a flag
+    # rather than a hardcoded path.
+    parser.add_argument("--train", default="./labeled_queries.parquet",
+                        help="labelled queries parquet to fit the head on")
     parser.add_argument("--no-cache", action="store_true",
                         help="re-encode the queries instead of reusing the cached embeddings")
     parser.add_argument("--dev", default=None,
@@ -222,7 +229,8 @@ def main():
                         help="skip the diagnostics figure")
     args = parser.parse_args()
 
-    train_df = pd.read_parquet("./labeled_queries.parquet")
+    train_df = pd.read_parquet(args.train)
+    print(f"training on {len(train_df)} queries from {args.train}")
     eval_df = pd.read_parquet(args.dev) if args.dev else None
     if eval_df is not None:
         print(f"early stopping on {len(eval_df)} queries from {args.dev}")
@@ -246,7 +254,12 @@ def main():
     # Encoding is the only real cost, and the cache key depends on the
     # encoder alone: embeddings don't change when the head does, so trying
     # both heads re-encodes nothing.
-    cache = None if args.no_cache else str(EMBEDDINGS_DIR / f"query_emb_{args.encoder}_train.npy")
+    # The cache key carries the training file's name as well as the encoder.
+    # Keyed on the encoder alone it would be reloaded for a different --train
+    # -- embeddings of the wrong queries, in the wrong order, returned in
+    # silence whenever the two files happened to have the same length.
+    cache = None if args.no_cache else str(
+        EMBEDDINGS_DIR / f"query_emb_{args.encoder}_{Path(args.train).stem}.npy")
     router.train(train_df, cache_path=cache, eval_df=eval_df)
 
 
