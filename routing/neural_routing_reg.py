@@ -173,9 +173,26 @@ class DistilBertGapRegressor(torch.nn.Module):
         out = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
         return self.head(mean_pool(out.last_hidden_state, attention_mask)).squeeze(-1)
 
-    def freeze_encoder_below(self, n_trainable_layers):
+    def freeze_encoder_below(self, n_trainable_layers, reinit=False):
         """Keep only the top N transformer blocks trainable. None leaves the
-        whole encoder trainable, 0 freezes it entirely."""
+        whole encoder trainable, 0 freezes it entirely.
+
+        :param reinit: discard the pretrained weights of those top blocks and
+            re-initialise them from the model's own initialiser, so they are
+            learned from this task alone. This is a CONTROL, not a tuning
+            knob: if a router whose top blocks start from noise matches one
+            that starts from the pretrained weights, then the pretrained
+            representation was contributing nothing and the model is running
+            on surface features -- which is the standing hypothesis here,
+            given that a word count matches this router's nDCG. Re-initialising
+            top layers is also a known few-sample fine-tuning technique, since
+            the topmost blocks are the ones most specialised to the masked
+            language modelling objective.
+
+            Expect it to be worse: two DistilBERT blocks are ~14M parameters
+            against 2590 training queries, and the frozen blocks below now
+            feed their output through random weights.
+        """
         if n_trainable_layers is None:
             return
         for p in self.encoder.parameters():
@@ -184,6 +201,12 @@ class DistilBertGapRegressor(torch.nn.Module):
             for block in self.encoder.transformer.layer[-n_trainable_layers:]:
                 for p in block.parameters():
                     p.requires_grad = True
+                if reinit:
+                    # _init_weights is the model's own scheme (normal(0,
+                    # initializer_range) for Linear/Embedding, ones/zeros for
+                    # LayerNorm), so the re-initialised blocks match how they
+                    # were first created rather than a torch default.
+                    block.apply(self.encoder._init_weights)
 
 
 class GapDataset(Dataset):
@@ -414,7 +437,8 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
           max_length=32, eval_every=500, warmup_ratio=0.06, huber_delta=0.15,
           decision_threshold=0.0, trainable_layers=None, out_path=None,
           seed=42, verbose=True, head_kind="mlp", n_centers=64,
-          plot_path=None, train_probe=500, select_on="loss"):
+          plot_path=None, train_probe=500, select_on="loss",
+          reinit_top=False):
     """
     Fits the regressor, saves a torch checkpoint, and writes the
     per-validation history next to it as <stem>_history.csv.
@@ -433,7 +457,10 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     model = DistilBertGapRegressor(model_path, hidden_dim, dropout,
                                    head_kind=head_kind, n_centers=n_centers).to(device)
-    model.freeze_encoder_below(trainable_layers)
+    model.freeze_encoder_below(trainable_layers, reinit=reinit_top)
+    if reinit_top:
+        print(f"top {trainable_layers} encoder block(s) re-initialised: "
+              f"pretrained weights discarded above the frozen part")
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"training {trainable / 1e6:.1f}M parameters on {device}")
 
@@ -721,6 +748,11 @@ def main():
                         help="training queries used for the train-side loss curve "
                              "and ROC; the whole set at every validation would "
                              "dominate the run's cost")
+    parser.add_argument("--reinit-top-layers", action="store_true",
+                        help="discard the pretrained weights of the trainable "
+                             "encoder blocks and learn them from scratch. A "
+                             "control: if the result is unchanged, the "
+                             "pretrained representation was not being used")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
@@ -735,6 +767,10 @@ def main():
     # Derived from the checkpoint name, so two runs written to different
     # --out values do not overwrite each other's figure.
     stem = Path(args.out).stem if args.out else "router_gap_reg"
+    # Marked in the figure name so a control run cannot silently overwrite
+    # the figure of the run it is meant to be compared against.
+    if args.reinit_top_layers and not args.out:
+        stem += "_reinit"
     plot_path = None if args.no_plot else (
         args.plot or str(Path("./artifacts/plots") / f"{stem}.png"))
 
@@ -747,7 +783,7 @@ def main():
           trainable_layers=args.trainable_layers, out_path=args.out,
           seed=args.seed, head_kind=args.head, n_centers=args.rbf_centers,
           plot_path=plot_path, train_probe=args.train_probe,
-          select_on=args.select_on)
+          select_on=args.select_on, reinit_top=args.reinit_top_layers)
 
 
 if __name__ == "__main__":
