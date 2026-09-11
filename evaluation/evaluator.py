@@ -1,4 +1,7 @@
 import argparse
+from pathlib import Path
+
+import numpy as np
 import pandas as pd
 import pyterrier as pt
 import pyterrier_alpha as pta
@@ -6,6 +9,7 @@ import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from routing.feature_router import MODEL_TYPES, FeatureRouter
+from routing.heads import LOSSES
 from routing.neural_routing import EMBEDDERS, HEADS, NeuralRouter
 from routing.neural_routing_full import FineTunedRouter
 from routing.neural_routing_reg import GapRouter
@@ -246,6 +250,36 @@ class evaluator:
             return [LABEL2ID[l] for l in self.confidencerouter.route_batch(queries_df)]
         return self.featurerouter.predict_from_features(self._router_features(queries_df))
 
+    def route_scores(self, queries_df, router):
+        """
+        P(semantic) per query, as a 1-d array: the continuous score behind
+        the routing decision, which is what ROC and precision-recall need.
+
+        Not every router has one. The prompt router emits a label from an
+        LLM and the confidence router thresholds a retrieval statistic, so
+        they are reported by their confusion matrix alone.
+
+        NOTE for the gap router: its scores are a fixed monotone squashing
+        of the predicted gap, not calibrated probabilities. Rankings --
+        and therefore ROC and PR, which only read the ordering -- are
+        valid; the absolute values are not, and a 0.5 cut on them is NOT
+        that router's decision rule (it has its own threshold). That is
+        why the confusion matrix here comes from _predict_routes and never
+        from these scores.
+        """
+        if router == "neural":
+            return np.asarray(self.neuralrouter.predict_proba(queries_df["query"].tolist()))
+        if router == "finetuned":
+            return self.finetunedrouter.predict_proba(queries_df["query"].tolist())[:, 1]
+        if router == "gap":
+            return self.gaprouter.predict_proba(queries_df["query"].tolist())[:, 1]
+        if router == "feature":
+            return np.asarray(self.featurerouter.proba_from_features(
+                self._router_features(queries_df)))
+        raise NotImplementedError(
+            f"router {router!r} produces decisions but no score, so ROC and "
+            f"precision-recall are undefined for it")
+
     def classification_metrics(self, test_queries_df, router):
         """:return: (macro-F1, F1 of the semantic class, accuracy, confusion
         matrix). The matrix rows are the true class and the columns the
@@ -312,6 +346,80 @@ ROUTERS = {"neural": "neural_router", "finetuned": "finetuned_router",
            "confidence": "confidence_router", "prompt": "prompt_router"}
 
 
+def plot_test_diagnostics(y_true, p_semantic, matrix, path, title=""):
+    """
+    The reference router's decision quality on the EVALUATION set: ROC,
+    precision-recall and the confusion matrix, in one figure.
+
+    There is no loss curve here -- nothing is being trained -- and unlike
+    the training figure there is a single split, because that is the whole
+    point: these are the numbers that were not used to pick anything.
+
+    :param matrix: the 2x2 from classification_metrics, i.e. the router's
+        REAL decisions. Deliberately not recomputed from p_semantic at 0.5:
+        the gap router decides on its own threshold, and a 0.5 cut would
+        draw a matrix for a router that does not exist.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from sklearn.metrics import (average_precision_score, precision_recall_curve,
+                                 roc_auc_score, roc_curve)
+    from routing.heads import _confusion_panel
+
+    y_true = np.asarray(y_true)
+    p = np.asarray(p_semantic)
+    # bm25 as the positive class for PR: diverting a query to BM25 is the
+    # action the router takes, and PR -- unlike ROC -- is not symmetric.
+    y0, s0 = (y_true == 0).astype(int), 1.0 - p
+
+    fig, ax = plt.subplots(2, 2, figsize=(11, 9))
+
+    fpr, tpr, _ = roc_curve(y_true, p)
+    auc = roc_auc_score(y_true, p)
+    ax[0, 0].plot(fpr, tpr, color="tab:green", label=f"AUC {auc:.3f}")
+    ax[0, 0].plot([0, 1], [0, 1], ls=":", c="grey", lw=1, label="caso")
+    ax[0, 0].set_xlabel("FPR")
+    ax[0, 0].set_ylabel("TPR")
+    ax[0, 0].set_title("ROC (positivo = semantic)", fontsize=10)
+    ax[0, 0].legend(fontsize=8)
+
+    prec, rec, _ = precision_recall_curve(y0, s0)
+    ap = average_precision_score(y0, s0)
+    ax[0, 1].plot(rec, prec, color="tab:green", label=f"AP {ap:.3f}")
+    ax[0, 1].axhline(y0.mean(), ls=":", lw=1, c="grey",
+                     label=f"tasso base {y0.mean():.3f}")
+    ax[0, 1].set_xlabel("recall bm25")
+    ax[0, 1].set_ylabel("precision bm25")
+    ax[0, 1].set_title("precision-recall (positivo = bm25)", fontsize=10)
+    ax[0, 1].legend(fontsize=8)
+
+    (tn, fp), (fn, tp) = matrix
+    pred = np.concatenate([np.zeros(tn), np.ones(fp), np.zeros(fn), np.ones(tp)])
+    truth = np.concatenate([np.zeros(tn + fp), np.ones(fn + tp)])
+    _confusion_panel(ax[1, 0], truth, pred, "decisioni reali")
+
+    ax[1, 1].axis("off")
+    diverted, n = tn + fn, tn + fp + fn + tp
+    lines = [title, "",
+             f"n = {n}   bm25 reali = {y0.mean():.3f}",
+             f"accuracy   {(tn + tp) / n:.3f}",
+             f"ROC AUC    {auc:.3f}",
+             f"AP bm25    {ap:.3f}", "",
+             f"dirottate su bm25: {diverted} di {n} ({diverted / n:.1%})"]
+    if diverted:
+        lines.append(f"   di cui giuste: {tn}  (precision {tn / diverted:.3f})")
+    lines += ["", "AUC 0.50 = caso.", "AP sotto il tasso base = peggio del caso."]
+    ax[1, 1].text(0, 1, "\n".join(lines), va="top", ha="left", fontsize=10,
+                  family="monospace", transform=ax[1, 1].transAxes)
+
+    fig.tight_layout()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+    print(f"\nwrote {path}")
+
+
 def load_eval_sets(names):
     topics = pd.concat([pd.read_parquet(EVAL_SETS[n][0]) for n in names], ignore_index=True)
     qrels = pd.concat([EVAL_SETS[n][1]() for n in names], ignore_index=True)
@@ -342,10 +450,20 @@ def main():
     parser.add_argument("--prompt-tp", type=int, default=2,
                         help="tensor_parallel_size, i.e. how many GPUs the LLM spans")
     parser.add_argument("--alpha", type=float, default=0.05)
+    parser.add_argument("--diagnostics-plot", default=None,
+                        help="where to write the ROC / precision-recall / confusion "
+                             "matrix figure for the --reference system on the "
+                             "evaluation set (default: ./diagnostics_<sets>_<reference>.png)")
+    parser.add_argument("--no-diagnostics-plot", action="store_true",
+                        help="skip that figure")
     # These must name variants that were actually trained: the artifact file
     # is keyed by the combination.
     parser.add_argument("--neural-encoder", default="minilm", choices=list(EMBEDDERS))
     parser.add_argument("--neural-head", default="logreg", choices=HEADS)
+    parser.add_argument("--neural-loss", default="bce", choices=LOSSES,
+                        help="which trained variant of the mlp head to load: the "
+                             "artifact name carries the loss, so 'weighted' and "
+                             "'bce' are two different files")
     parser.add_argument("--finetuned-checkpoint", default=None,
                         help="checkpoint for the end-to-end fine-tuned router "
                              "(default: artifacts/finetuned/router_distilbert_e2e.pt). "
@@ -397,7 +515,10 @@ def main():
         print(f"gap_router decision threshold: {gaprouter.threshold:+.4f}\n")
 
     ev = evaluator(
-        neuralrouter=NeuralRouter(encoder=args.neural_encoder, head=args.neural_head),
+        # head_params only steers which artifact file is loaded here; nothing
+        # is trained in the evaluator.
+        neuralrouter=NeuralRouter(encoder=args.neural_encoder, head=args.neural_head,
+                                  head_params={"loss": args.neural_loss}),
         finetunedrouter=finetunedrouter,
         gaprouter=gaprouter,
         featurerouter=FeatureRouter(args.feature_model),
@@ -494,6 +615,34 @@ def main():
         diverted = tn + fn
         print(f"{'':<18}diverted to bm25: {diverted} of {tn + fp + fn + tp}"
               + (f", {tn} correct (precision {tn / diverted:.3f})" if diverted else ""))
+
+    # ---- 5. diagnostics figure for the reference system ----------------
+    # Only the reference, and only on the evaluation set: these are the
+    # numbers nothing was selected on, unlike the panels the training
+    # script draws on its dev split.
+    if not args.no_diagnostics_plot:
+        by_system = {v: k for k, v in ROUTERS.items()}
+        ref_router = by_system.get(args.reference)
+        if ref_router is None:
+            print(f"\nno diagnostics figure: --reference {args.reference} is a "
+                  f"retrieval system, not a router, so it makes no routing decision")
+        elif "label" not in topics.columns:
+            print("\nno diagnostics figure: the evaluation topics carry no `label` "
+                  "column, so there is no ground truth to score the decisions against")
+        else:
+            try:
+                _, _, _, matrix = ev.classification_metrics(topics, ref_router)
+                plot_test_diagnostics(
+                    encode_labels(topics["label"]),
+                    ev.route_scores(topics, ref_router),
+                    matrix,
+                    args.diagnostics_plot or f"./diagnostics_{tag}_{args.reference}.png",
+                    title=f"{args.reference} su {tag} (evaluation set)")
+            except NotImplementedError as e:
+                print(f"\nno diagnostics figure: {e}")
+            except Exception as e:
+                # A failed plot must not lose the results printed above.
+                print(f"\ndiagnostics figure failed: {type(e).__name__}: {e}")
 
     means.rename("value").reset_index().to_csv(f"./results_{tag}_summary.csv", index=False)
     print(f"\nwrote ./results_{tag}_summary.csv and ./results_{tag}_per_query.csv")

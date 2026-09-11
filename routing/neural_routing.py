@@ -14,7 +14,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.feature_groups import ID2LABEL, encode_labels
 # Defined in its own module so pickle records it as routing.heads.TorchMLPHead
 # instead of __main__.TorchMLPHead, which only this script could reload.
-from routing.heads import SELECT_ON, TorchMLPHead
+from routing.heads import LOSSES, SELECT_ON, TorchMLPHead
 
 # encoder -> (path, query prefix, whether to L2-normalise)
 #
@@ -42,6 +42,7 @@ HEADS = ("logreg", "mlp")
 # rest of the project's paths.
 HEADS_DIR = Path("./artifacts/heads")
 EMBEDDINGS_DIR = Path("./artifacts/embeddings")
+PLOTS_DIR = Path("./artifacts/plots")
 
 
 class NeuralRouter:
@@ -72,10 +73,13 @@ class NeuralRouter:
         self.head_kind = head
         self.batch_size = batch_size
         self.head_params = head_params or {}
-        # One artifact per (encoder, head) so the variants don't overwrite
-        # each other.
+        # One artifact per (encoder, head, loss) so the variants don't
+        # overwrite each other. The default loss adds no suffix, so the
+        # artifacts trained before --loss existed keep their names.
+        loss_tag = self.head_params.get("loss", "bce")
+        suffix = "" if loss_tag == "bce" else f"_{loss_tag}"
         self.model_dir = str(model_dir
-                             or HEADS_DIR / f"routing_head_{encoder}_{head}.joblib")
+                             or HEADS_DIR / f"routing_head_{encoder}_{head}{suffix}.joblib")
         self._embedder = None
         self.head = None
 
@@ -126,6 +130,17 @@ class NeuralRouter:
 
         head = self._new_head()
         fit_kwargs = {}
+
+        # loss="weighted" weights each training example by |gap|, so it needs
+        # the gap columns. Checked here rather than inside fit() so the error
+        # arrives before the queries are encoded.
+        if getattr(head, "loss", "bce") == "weighted":
+            if not {"ndcg_bm25", "ndcg_semantic"} <= set(train_df.columns):
+                raise ValueError(
+                    "--loss weighted needs ndcg_bm25 / ndcg_semantic in the "
+                    "training parquet; regenerate it with data/label_generator.py")
+            fit_kwargs["train_gap"] = (train_df["ndcg_bm25"]
+                                       - train_df["ndcg_semantic"]).to_numpy()
         if eval_df is not None:
             if not isinstance(head, TorchMLPHead):
                 print("head='logreg' has no early stopping; the eval set is ignored")
@@ -181,6 +196,12 @@ def main():
     parser.add_argument("--select-on", default="loss", choices=SELECT_ON,
                         help="what early stopping keeps: the lowest validation loss, or "
                              "the highest routing gain (needs --dev with the ndcg columns)")
+    parser.add_argument("--loss", default="bce", choices=LOSSES,
+                        help="'bce' treats every query alike; 'weighted' weights "
+                             "each one by |ndcg_bm25 - ndcg_semantic|, which is the "
+                             "cost-sensitive form of maximising the routing gain -- "
+                             "near-ties stop driving the gradient without needing an "
+                             "epsilon filter. Needs the ndcg columns in the parquets")
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--head-batch-size", type=int, default=1024,
                         help="examples per gradient step. On a small training set the "
@@ -192,6 +213,13 @@ def main():
     parser.add_argument("--val-fraction", type=float, default=0.1,
                         help="size of the internal validation slice, used only when "
                              "--dev is not given")
+    parser.add_argument("--plot", default=None,
+                        help="where to write the training diagnostics figure "
+                             "(default: artifacts/plots/routing_head_<encoder>_<head>.png). "
+                             "Loss curves, ROC, precision-recall and the confusion "
+                             "matrices, each on train and validation")
+    parser.add_argument("--no-plot", action="store_true",
+                        help="skip the diagnostics figure")
     args = parser.parse_args()
 
     train_df = pd.read_parquet("./labeled_queries.parquet")
@@ -199,10 +227,20 @@ def main():
     if eval_df is not None:
         print(f"early stopping on {len(eval_df)} queries from {args.dev}")
 
+    if args.head != "mlp" and args.loss != "bce":
+        parser.error("--loss only applies to --head mlp; the linear probe is "
+                     "fitted by scikit-learn and has no weighting hook here")
+
+    suffix = "" if args.loss == "bce" else f"_{args.loss}"
+    plot_path = None if args.no_plot else (
+        args.plot
+        or str(PLOTS_DIR / f"routing_head_{args.encoder}_{args.head}{suffix}.png"))
+
     head_params = dict(epochs=args.epochs, batch_size=args.head_batch_size, lr=args.lr,
                        hidden_dim=args.hidden_dim, dropout=args.dropout,
                        patience=args.patience, val_fraction=args.val_fraction,
-                       select_on=args.select_on)
+                       select_on=args.select_on, plot_path=plot_path,
+                       loss=args.loss)
     router = NeuralRouter(encoder=args.encoder, head=args.head,
                           head_params=head_params if args.head == "mlp" else None)
     # Encoding is the only real cost, and the cache key depends on the
