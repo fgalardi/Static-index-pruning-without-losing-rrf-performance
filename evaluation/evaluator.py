@@ -580,11 +580,16 @@ def main():
             print(f"\n--- {metric} ---  best single system {best_single:.4f}, "
                   f"oracle {m['oracle']:.4f}, headroom {headroom:+.4f}")
             if headroom > 0:
+                # The absolute figure first: every number here is measured by
+                # running that system over the same queries, so a router's
+                # nDCG stands on its own and the delta is only a comparison
+                # between two measured values.
+                print(f"  {'system':<20}{'nDCG@10':>10}{'vs best':>10}{'of headroom':>14}")
                 for s in systems:
-                    if s in ("oracle", "bm25", "biencoder"):
+                    if s == "oracle":
                         continue
-                    print(f"  {s:<20}{m[s] - best_single:>+9.4f}"
-                          f"   {(m[s] - best_single) / headroom:>7.1%} of headroom")
+                    print(f"  {s:<20}{m[s]:>10.4f}{m[s] - best_single:>+10.4f}"
+                          f"{(m[s] - best_single) / headroom:>13.1%}")
 
     # ---- 4. routing accuracy and latency ------------------------------
     print("\n" + "=" * 70)

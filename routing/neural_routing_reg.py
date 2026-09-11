@@ -1,9 +1,10 @@
 """
 End-to-end router as a REGRESSION on the nDCG gap.
 
-Why this exists. The routing gain is linear in the gap:
+Why this exists. The router's nDCG is the mean, over the queries, of the
+nDCG@10 of the system it picked for each:
 
-    gain = sum over the diverted queries of (ndcg_bm25 - ndcg_semantic)
+    mean_i [ ndcg_bm25_i if diverted else ndcg_semantic_i ]
 
 so the optimal policy is "divert iff E[gap | query] > 0" -- a sign test on
 an estimated magnitude. The binary formulation (neural_routing.py,
@@ -37,8 +38,8 @@ hardest.
 
 Expect a terrible R^2, and do not read it as failure. Routing does not need
 an accurate gap, it needs the right SIGN where the gap is large; a model
-that explains little variance can still gain if its errors sit on the
-near-ties, where they cost nothing. Judge this on the router's own mean
+that explains little variance can still come out ahead if its errors sit on
+the near-ties, where they cost nothing. Judge this on the router's own mean
 nDCG@10, exactly as the classifiers had to be judged on it rather than on
 accuracy.
 
@@ -62,9 +63,10 @@ from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warm
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.feature_groups import ID2LABEL, encode_labels
-# Same gain / precision / recall summary the other two routers print, so all
+# Same nDCG / precision / recall summary the other two routers print, so all
 # three are read off the same scale.
-from routing.heads import SELECT_ON, SMOOTH_WINDOW, validation_metrics
+from routing.heads import (SELECT_ON, SMOOTH_WINDOW, router_ndcg,
+                           validation_metrics)
 # Shared with the classification router on purpose: the sentence vector must
 # be formed identically or the comparison measures pooling, not the target.
 from routing.neural_routing_full import MODEL_PATH, mean_pool
@@ -140,7 +142,7 @@ class DistilBertGapRegressor(torch.nn.Module):
     scalar: the predicted ndcg_bm25 - ndcg_semantic for that query.
 
     No activation on the output. The prediction stays in nDCG units, which
-    is what makes it directly interpretable as an expected gain and makes
+    is what makes it directly interpretable as an expected difference and makes
     the decision threshold meaningful (0.0 is the theoretical optimum for an
     unbiased estimator).
 
@@ -232,28 +234,29 @@ def warn_if_filtered(gap, name):
         print(f"{name}: smallest |gap| {smallest:.4g}, near-ties present")
 
 
-def routing_metrics(pred_gap, y_true, gap, threshold, baseline=None):
+def routing_metrics(pred_gap, y_true, threshold, ndcg=None):
     """The same summary the classifiers report. A query is diverted to BM25
     when its predicted gap exceeds the threshold, so `pred` is 0 (bm25)
     there and 1 (semantic) elsewhere -- the encoding validation_metrics
     expects.
 
-    :param baseline: mean ndcg_semantic over these queries, which turns the
-        summary's routing figure into the router's own mean nDCG@10."""
+    :param ndcg: (ndcg_bm25, ndcg_semantic) over these queries, which lets
+        the summary report the router's own mean nDCG@10."""
     pred = np.where(np.asarray(pred_gap) > threshold, 0, 1)
-    return validation_metrics(pred, y_true, gap, baseline)
+    return validation_metrics(pred, y_true, ndcg)
 
 
-def best_on_grid(pred_gap, gap, baseline=0.0, grid=THRESHOLD_GRID):
+def best_on_grid(pred_gap, ndcg, grid=THRESHOLD_GRID):
     """Highest mean nDCG@10 reachable by moving the threshold, and where.
     Diagnostic only: it peeks at the labels of the split it is computed on."""
     pred_gap = np.asarray(pred_gap)
-    vals = np.array([baseline + gap[pred_gap > t].sum() / len(gap) for t in grid])
+    vals = np.array([router_ndcg(np.where(pred_gap > t, 0, 1), *ndcg)
+                     for t in grid])
     i = int(vals.argmax())
     return float(grid[i]), float(vals[i])
 
 
-def plot_gap_diagnostics(history, train, val, threshold, baseline, path,
+def plot_gap_diagnostics(history, train, val, threshold, ndcg_val, path,
                          best_step=None, title=""):
     """
     Six panels for a REGRESSOR, not a transcription of the classifier's
@@ -262,6 +265,8 @@ def plot_gap_diagnostics(history, train, val, threshold, baseline, path,
     :param train/val: (true gap, predicted gap) from the RESTORED
         checkpoint. `train` is the fixed probe subsample, not the whole
         training set.
+    :param ndcg_val: (ndcg_bm25, ndcg_semantic) for the validation queries,
+        so every nDCG panel reads the score of the system actually picked.
 
     The panel that earns its place is the scatter. A classifier can only
     show you whether it got the side right; a regressor predicts a
@@ -272,7 +277,8 @@ def plot_gap_diagnostics(history, train, val, threshold, baseline, path,
     quadrants ARE the confusion matrix, with the magnitudes still visible.
 
     Exact ties are dropped from ROC and the confusion matrix: sign(0) is
-    not a class. They stay in the loss and in the gain, where they belong.
+    not a class. They stay in the loss and in the nDCG, where they belong --
+    a tie contributes the same score either way, which is the point.
     """
     import matplotlib
     matplotlib.use("Agg")
@@ -332,17 +338,19 @@ def plot_gap_diagnostics(history, train, val, threshold, baseline, path,
     ax[0, 2].set_title("ROC (positivo = vince bm25)", fontsize=10)
     ax[0, 2].legend(fontsize=8)
 
-    # --- 4. gain as a function of the threshold --------------------------
+    # --- 4. nDCG as a function of the threshold --------------------------
     # A grid spanning the PREDICTIONS, not the fixed THRESHOLD_GRID: the
     # predictions are shrunk into a narrow band, and a grid chosen in
     # advance can miss it almost entirely.
     grid = np.linspace(np.min(pred_va), np.max(pred_va), 300)
-    vals = np.array([baseline + np.asarray(gap_va)[np.asarray(pred_va) > t].sum()
-                     / len(gap_va) for t in grid])
+    pv = np.asarray(pred_va)
+    vals = np.array([router_ndcg(np.where(pv > t, 0, 1), *ndcg_val) for t in grid])
+    sem_only = float(np.mean(ndcg_val[1]))
     ax[1, 0].plot(grid, vals, color="tab:green")
-    # The always-semantic line: below it the router is worse than not routing.
-    ax[1, 0].axhline(baseline, c="grey", lw=1, ls=":",
-                     label=f"solo denso {baseline:.4f}")
+    # The always-semantic system, measured on the same queries: below this
+    # line the router is worse than not routing at all.
+    ax[1, 0].axhline(sem_only, c="grey", lw=1, ls=":",
+                     label=f"solo denso {sem_only:.4f}")
     ax[1, 0].axvline(threshold, c="tab:red", lw=1.2,
                      label=f"configurata {threshold:+.3f} -> {vals[np.argmin(np.abs(grid - threshold))]:.4f}")
     ax[1, 0].axvline(grid[vals.argmax()], ls="--", c="grey", lw=1,
@@ -375,8 +383,8 @@ def plot_gap_diagnostics(history, train, val, threshold, baseline, path,
               f"gap veri in   [{g.min():+.4f}, {g.max():+.4f}]",
               "",
               f"dirottate {int(routed.sum())} di {len(p)} ({routed.mean():.1%})",
-              f"nDCG del router {baseline + g[routed].sum() / len(g):.4f}",
-              f"solo denso      {baseline:.4f}"]
+              f"nDCG del router {router_ndcg(np.where(routed, 0, 1), *ndcg_val):.4f}",
+              f"solo denso      {sem_only:.4f}"]
     ax[1, 2].text(0, 1, "\n".join(lines), va="top", ha="left", fontsize=10,
                   family="monospace", transform=ax[1, 2].transAxes)
 
@@ -413,9 +421,9 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
 
     There is no early stopping: the run always completes `epochs` epochs and
     the validations only decide which state is kept. The kept state is the
-    one with the lowest validation Huber loss -- NOT the highest gain, which
+    one with the lowest validation Huber loss -- NOT the highest nDCG, which
     is a high-variance statistic whose maximum over many evaluations mostly
-    picks the lucky one. The gain is reported at every validation, at the
+    picks the lucky one. The nDCG is reported at every validation, at the
     configured decision threshold and at the best threshold on the grid, so
     both the shipped operating point and its headroom are visible.
     """
@@ -449,17 +457,18 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     probe_idx = np.random.default_rng(seed).permutation(len(train_df))[:train_probe]
     gap_probe = gap_train[probe_idx]
 
-    # Every query the router leaves alone scores exactly this, so it is the
-    # constant the router's own mean nDCG@10 is measured from:
-    #   ndcg_router = baseline + sum over the diverted of gap_i / n
-    baseline = float(eval_df["ndcg_semantic"].mean())
-    print(f"dev baseline (always-semantic) nDCG@10 {baseline:.4f}")
+    # The two per-query nDCG@10 columns of the validation split: every
+    # reported figure scores each query with the system the router chose for
+    # it, so both are needed and neither is a reference point.
+    ndcg_val = (eval_df["ndcg_bm25"].to_numpy(), eval_df["ndcg_semantic"].to_numpy())
+    print(f"dev, sistema sempre-denso: nDCG@10 {ndcg_val[1].mean():.4f}   "
+          f"sempre-bm25 {ndcg_val[0].mean():.4f}")
     probe_loader = DataLoader(
         GapDataset(train_df["query"].iloc[probe_idx], gap_probe),
         batch_size=256, shuffle=False, collate_fn=collate)
 
-    # Huber, not MSE: the large-|gap| examples are the ones that matter for
-    # the gain, but they are also where a single missing judgement swings the
+    # Huber, not MSE: the large-|gap| examples are the ones that decide the
+    # router's nDCG, but they are also where a single missing judgement swings the
     # target by a lot. Huber keeps their influence linear instead of squared.
     loss_fn = torch.nn.HuberLoss(delta=huber_delta)
 
@@ -492,8 +501,8 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
             delta=huber_delta))
         mae = float(np.abs(pred_gap - gap_val).mean())
         rho = float(spearmanr(pred_gap, gap_val).statistic)
-        stats = routing_metrics(pred_gap, y_val, gap_val, decision_threshold, baseline)
-        t_best, ndcg_best = best_on_grid(pred_gap, gap_val, baseline)
+        stats = routing_metrics(pred_gap, y_val, decision_threshold, ndcg_val)
+        t_best, ndcg_best = best_on_grid(pred_gap, ndcg_val)
         train_loss = float(torch.nn.functional.huber_loss(
             torch.from_numpy(predict(model, probe_loader, device)),
             torch.from_numpy(gap_probe.astype(np.float32)), delta=huber_delta))
@@ -563,7 +572,7 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
             history,
             train=(gap_probe, predict(model, probe_loader, device)),
             val=(gap_val, predict(model, val_loader, device)),
-            threshold=decision_threshold, baseline=baseline, path=plot_path,
+            threshold=decision_threshold, ndcg_val=ndcg_val, path=plot_path,
             best_step=best_step,
             title=f"gap router  head={head_kind} layers={trainable_layers} "
                   f"bs={batch_size} delta={huber_delta} lr={encoder_lr}/{head_lr}")

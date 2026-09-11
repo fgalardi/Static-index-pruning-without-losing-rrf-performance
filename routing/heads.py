@@ -32,21 +32,23 @@ SELECT_ON = ("loss", "ndcg")
 # validations is close to measuring the same model three times: the signal
 # survives, the noise divides by sqrt(3), and the inflation roughly halves.
 # It does not remove the bias -- only selecting on the loss does that, being
-# an average over every validation query rather than a sum over the diverted
-# ones.
+# an average over every validation query, where the nDCG of a router that
+# diverts few queries rests on those few.
 SMOOTH_WINDOW = 3
 
 # Training objectives.
 #   "bce"      -- plain cross-entropy: every query counts the same, whether
 #                 the routing decision is worth 0.001 or 0.4 of nDCG.
-#   "weighted" -- cross-entropy weighted by |gap|. This is the cost-sensitive
-#                 reduction of maximising the routing gain: with a stochastic
-#                 policy, E[nDCG] = sum_i (ndcg_semantic_i + p_i * gap_i), so
-#                 the only part the model controls is sum_i p_i * gap_i, and
-#                 maximising it is equivalent to weighted classification with
-#                 label sign(gap_i) and weight |gap_i|.
+#   "weighted" -- cross-entropy weighted by |d_i|, where d_i = ndcg_bm25_i -
+#                 ndcg_semantic_i is how much the choice is worth on query i.
+#                 This is the cost-sensitive reduction of maximising the
+#                 router's expected nDCG: under a stochastic policy,
+#                 E[nDCG] = sum_i (ndcg_semantic_i + p_i * d_i), and the only
+#                 term the model controls is sum_i p_i * d_i, whose maximiser
+#                 is weighted classification with label sign(d_i) and weight
+#                 |d_i|.
 #
-#                 Weighting rather than optimising sum_i p_i * gap_i directly
+#                 Weighting rather than optimising sum_i p_i * d_i directly
 #                 is deliberate. That objective is linear in p, so its optimum
 #                 is a saturated deterministic policy: the head would stop
 #                 producing usable probabilities, which kills both calibration
@@ -196,22 +198,30 @@ def plot_diagnostics(history, train, val, path, title=""):
     print(f"  diagnostics written to {path}", flush=True)
 
 
-def validation_metrics(pred, y_true, gap=None, baseline=None):
+def router_ndcg(pred, ndcg_bm25, ndcg_semantic):
+    """
+    The router's own mean nDCG@10: each query scores the nDCG@10 of the
+    system the router chose for it, and the figure is the plain mean over
+    the queries. Class 0 is bm25, 1 is semantic.
+
+        mean_i [ ndcg_bm25_i if pred_i == bm25 else ndcg_semantic_i ]
+
+    Nothing is retrieved again -- both per-query columns are already in the
+    labelled parquet -- and the result is exact rather than an estimate: the
+    router picks one system wholesale, so its ranking IS that system's
+    ranking, whose nDCG was already measured.
+    """
+    return float(np.where(np.asarray(pred) == 0,
+                          np.asarray(ndcg_bm25, dtype=float),
+                          np.asarray(ndcg_semantic, dtype=float)).mean())
+
+
+def validation_metrics(pred, y_true, ndcg=None):
     """Per-epoch validation summary. Class 0 is bm25, 1 is semantic.
 
-    :param gap: ndcg_bm25 - ndcg_semantic per validation query.
-    :param baseline: mean ndcg_semantic over the same queries.
-
-    With both, `ndcg` is the router's own mean nDCG@10 on the split:
-
-        mean_i [ ndcg_bm25_i if diverted else ndcg_semantic_i ]
-            = mean(ndcg_semantic) + sum over the diverted of gap_i / n
-
-    which is why it costs nothing to compute -- no retrieval is re-run, the
-    two per-query columns are already in the labelled parquet -- and why it
-    is exact rather than an estimate: the router picks one arm wholesale, so
-    its ranking IS that arm's ranking and that query's nDCG was already
-    measured.
+    :param ndcg: (ndcg_bm25, ndcg_semantic) per validation query, one array
+        each. With it, `ndcg` is the router's mean nDCG@10 on the split; see
+        router_ndcg.
     """
     pred = np.asarray(pred)
     y_true = np.asarray(y_true)
@@ -224,8 +234,7 @@ def validation_metrics(pred, y_true, gap=None, baseline=None):
         "routed": n_routed,
         "precision_bm25": tp / n_routed if n_routed else float("nan"),
         "recall_bm25": tp / n_bm25 if n_bm25 else float("nan"),
-        "ndcg": (float(baseline + np.asarray(gap, dtype=float)[routed].sum() / len(pred))
-                 if gap is not None and baseline is not None else float("nan")),
+        "ndcg": router_ndcg(pred, *ndcg) if ndcg is not None else float("nan"),
     }
 
 
@@ -254,12 +263,13 @@ class TorchMLPHead:
             raise ValueError(f"select_on must be one of {SELECT_ON}, got {select_on!r}")
         if loss not in LOSSES:
             raise ValueError(f"loss must be one of {LOSSES}, got {loss!r}")
-        # See LOSSES above. "weighted" needs the per-query gap, passed to
-        # fit() as train_gap (and eval_gap for the validation split).
+        # See LOSSES above. "weighted" needs the two per-query nDCG columns,
+        # passed to fit() as train_ndcg (and eval_ndcg for the validation
+        # split).
         self.loss = loss
         # "loss": keep the epoch with the lowest validation cross-entropy.
-        # "gain": keep the epoch with the highest routing gain, i.e. the
-        # quantity the router is actually judged on. Needs eval_gap.
+        # "ndcg": keep the epoch with the highest mean nDCG@10 of the router,
+        # i.e. the quantity it is actually judged on. Needs eval_ndcg.
         self.select_on = select_on
         self.hidden_dim = hidden_dim
         self.epochs = epochs
@@ -290,21 +300,22 @@ class TorchMLPHead:
             torch.nn.Linear(self.hidden_dim, out_dim),
         )
 
-    def fit(self, X, y, eval_set=None, eval_gap=None, train_gap=None,
-            eval_baseline=None):
+    def fit(self, X, y, eval_set=None, eval_ndcg=None, train_ndcg=None):
         """
         :param eval_set: (X_val, y_val) to early-stop on, instead of a slice
             of the training data. This matters whenever the training set is
-            small or deliberately skewed -- a run trained only on high-gap
-            queries would otherwise validate on high-gap queries too, and
+            small or deliberately skewed -- a run trained only on wide-margin
+            queries would otherwise validate on wide-margin queries too, and
             stop according to a distribution it will never see at inference.
-        :param eval_gap: ndcg_bm25 - ndcg_semantic for the eval_set queries.
-            Required by select_on="gain", and by loss="weighted" to weight
-            the validation loss the same way as the training one.
-        :param train_gap: the same quantity for the TRAINING queries.
-            Required by loss="weighted". When no eval_set is given it is
-            split along with X and y, so the internal validation slice gets
-            its own weights.
+        :param eval_ndcg: (ndcg_bm25, ndcg_semantic) for the eval_set
+            queries, one array each. Required by select_on="ndcg", which
+            scores each validation by the nDCG@10 of the system the router
+            picked per query, and by loss="weighted", which weights the
+            validation loss the same way as the training one.
+        :param train_ndcg: the same pair for the TRAINING queries. Required
+            by loss="weighted". When no eval_set is given it is split along
+            with X and y, so the internal validation slice gets its own
+            weights.
         """
         torch.manual_seed(self.random_state)
         rng = np.random.default_rng(self.random_state)
@@ -316,18 +327,24 @@ class TorchMLPHead:
         # a two-column predict_proba.
         self.classes_ = np.array([0, 1])
 
-        if self.loss == "weighted" and train_gap is None:
+        def as_pair(p):
+            """(ndcg_bm25, ndcg_semantic) as two float arrays, or None."""
+            return None if p is None else (np.asarray(p[0], dtype=np.float64),
+                                           np.asarray(p[1], dtype=np.float64))
+
+        if self.loss == "weighted" and train_ndcg is None:
             raise ValueError(
-                "loss='weighted' needs train_gap (ndcg_bm25 - ndcg_semantic "
-                "per training query); pass it to fit()")
-        train_gap = None if train_gap is None else np.asarray(train_gap, dtype=np.float64)
+                "loss='weighted' needs train_ndcg, the (ndcg_bm25, "
+                "ndcg_semantic) pair per training query; pass it to fit()")
+        train_ndcg = as_pair(train_ndcg)
+        eval_ndcg = as_pair(eval_ndcg)
 
         if eval_set is not None:
             X_train, y_train = X, y
-            gap_train = train_gap
+            ndcg_train = train_ndcg
             X_val = np.asarray(eval_set[0], dtype=np.float32)
             y_val = np.asarray(eval_set[1]).astype(np.int64)
-            gap_val = None if eval_gap is None else np.asarray(eval_gap, dtype=np.float64)
+            ndcg_val = eval_ndcg
         else:
             # Held-out split for early stopping: with labels as noisy as
             # these, an MLP has enough capacity to start memorising noise.
@@ -336,17 +353,19 @@ class TorchMLPHead:
             val_idx, train_idx = order[:n_val], order[n_val:]
             X_train, y_train = X[train_idx], y[train_idx]
             X_val, y_val = X[val_idx], y[val_idx]
-            # The gap follows the same split, otherwise the weights would be
-            # paired with the wrong queries.
-            gap_train = None if train_gap is None else train_gap[train_idx]
-            gap_val = None if train_gap is None else train_gap[val_idx]
-            if eval_gap is None:
-                eval_gap = gap_val
+            # The nDCG columns follow the same split, otherwise the weights
+            # would be paired with the wrong queries.
+            ndcg_train = (None if train_ndcg is None
+                          else tuple(a[train_idx] for a in train_ndcg))
+            ndcg_val = (None if train_ndcg is None
+                        else tuple(a[val_idx] for a in train_ndcg))
+            if eval_ndcg is None:
+                eval_ndcg = ndcg_val
 
         select_ndcg = self.select_on == "ndcg"
-        if select_ndcg and (eval_gap is None or eval_baseline is None):
-            print("  select_on='ndcg' needs eval_gap and eval_baseline; "
-                  "falling back to the loss", flush=True)
+        if select_ndcg and eval_ndcg is None:
+            print("  select_on='ndcg' needs eval_ndcg; falling back to the loss",
+                  flush=True)
             select_ndcg = False
         ndcg_seen = []          # for the moving average, see SMOOTH_WINDOW
 
@@ -361,17 +380,17 @@ class TorchMLPHead:
 
         if self.loss == "weighted":
             per_example = torch.nn.CrossEntropyLoss(reduction="none")
-            wt = torch.from_numpy(gap_weights(gap_train)).to(device)
-            if gap_val is None:
-                # Without the validation gaps the two losses would be on
+            wt = torch.from_numpy(gap_weights(ndcg_train[0] - ndcg_train[1])).to(device)
+            if ndcg_val is None:
+                # Without the validation columns the two losses would be on
                 # different scales, and early stopping would compare a
                 # weighted training objective against an unweighted
                 # validation one.
-                print("  loss='weighted' but the eval set has no gap: the "
-                      "validation loss stays unweighted", flush=True)
+                print("  loss='weighted' but the eval set has no nDCG columns: "
+                      "the validation loss stays unweighted", flush=True)
                 wv = None
             else:
-                wv = torch.from_numpy(gap_weights(gap_val)).to(device)
+                wv = torch.from_numpy(gap_weights(ndcg_val[0] - ndcg_val[1])).to(device)
 
             def loss_fn(logits, target, w=None):
                 raw = per_example(logits, target)
@@ -409,7 +428,7 @@ class TorchMLPHead:
                 # losses would NOT be comparable to val_loss: it is computed
                 # with dropout active and while the weights are still moving.
                 train_loss = loss_fn(self.model_(Xt), yt, wt).item()
-            stats = validation_metrics(pred, y_val, eval_gap, eval_baseline)
+            stats = validation_metrics(pred, y_val, eval_ndcg)
             ndcg_seen.append(stats["ndcg"])
             history["epoch"].append(epoch + 1)
             history["train_loss"].append(train_loss)

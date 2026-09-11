@@ -136,10 +136,14 @@ def main():
                       routed_mean=("routed", "mean"), n=("ndcg", "size"))
                  .reset_index().sort_values("ndcg_mean", ascending=False))
 
+    # encoder_lr printed in scientific notation: at four decimals 1e-5 and
+    # 2e-5 both render as 0.0000 and the rows look duplicated.
+    show = per_cfg.copy()
+    show["encoder_lr"] = show["encoder_lr"].map(lambda v: f"{v:.0e}")
     print("\n" + "=" * 78)
     print(f"PER CONFIGURATION (mean over {len(args.seeds)} seeds), best first")
     print("=" * 78)
-    print(per_cfg.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+    print(show.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
 
     print("\n" + "=" * 78)
     print("DISTRIBUTION -- this is the result, not the top row")
@@ -151,6 +155,17 @@ def main():
           f"   media {spread_cfg.mean():.4f}   sd {spread_cfg.std():.4f}")
     print(f"  sd fra configurazioni {spread_cfg.std():.4f}")
     print(f"  sd fra semi, media    {within:.4f}")
+
+    # Without the always-semantic baseline the numbers above are not a
+    # result: a router's nDCG only means something next to what not routing
+    # at all would have scored on the same queries.
+    dev = pd.read_parquet(args.dev)
+    baseline = float(dev["ndcg_semantic"].mean())
+    beat = int((spread_cfg > baseline).sum())
+    print(f"\n  solo denso (always-semantic)  {baseline:.4f}")
+    print(f"  configurazioni che lo battono  {beat} su {len(per_cfg)}")
+    if beat:
+        print(f"  margine della migliore         {spread_cfg.max() - baseline:+.4f}")
     print("\n  Se le due deviazioni sono simili, la scelta degli iperparametri "
           "non\n  produce un effetto distinguibile dal rumore di riaddestramento.")
     print(f"\nwrote {args.out}")

@@ -131,16 +131,20 @@ class NeuralRouter:
         head = self._new_head()
         fit_kwargs = {}
 
-        # loss="weighted" weights each training example by |gap|, so it needs
-        # the gap columns. Checked here rather than inside fit() so the error
-        # arrives before the queries are encoded.
+        def ndcg_pair(df):
+            """The two per-query nDCG@10 columns, as the head expects them."""
+            return (df["ndcg_bm25"].to_numpy(), df["ndcg_semantic"].to_numpy())
+
+        # loss="weighted" weights each training example by how much the choice
+        # is worth on that query, so it needs both nDCG columns. Checked here
+        # rather than inside fit() so the error arrives before the queries are
+        # encoded.
         if getattr(head, "loss", "bce") == "weighted":
             if not {"ndcg_bm25", "ndcg_semantic"} <= set(train_df.columns):
                 raise ValueError(
                     "--loss weighted needs ndcg_bm25 / ndcg_semantic in the "
                     "training parquet; regenerate it with data/label_generator.py")
-            fit_kwargs["train_gap"] = (train_df["ndcg_bm25"]
-                                       - train_df["ndcg_semantic"]).to_numpy()
+            fit_kwargs["train_ndcg"] = ndcg_pair(train_df)
         if eval_df is not None:
             if not isinstance(head, TorchMLPHead):
                 print("head='logreg' has no early stopping; the eval set is ignored")
@@ -148,11 +152,9 @@ class NeuralRouter:
                 fit_kwargs["eval_set"] = (self.embed(eval_df["query"]),
                                           encode_labels(eval_df["label"]).to_numpy())
                 if {"ndcg_bm25", "ndcg_semantic"} <= set(eval_df.columns):
-                    fit_kwargs["eval_gap"] = (eval_df["ndcg_bm25"]
-                                              - eval_df["ndcg_semantic"]).to_numpy()
-                    # The constant the router's own nDCG is measured from:
-                    # every query it leaves alone scores exactly this.
-                    fit_kwargs["eval_baseline"] = float(eval_df["ndcg_semantic"].mean())
+                    # Both columns, so each validation query can be scored with
+                    # whichever system the router picked for it.
+                    fit_kwargs["eval_ndcg"] = ndcg_pair(eval_df)
                 else:
                     print("the eval set has no ndcg_bm25 / ndcg_semantic columns, "
                           "so the router's nDCG cannot be reported")
