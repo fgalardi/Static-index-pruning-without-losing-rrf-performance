@@ -33,7 +33,7 @@ def generate_labels(queries_df, qrels_df, epsilon, bm25=None, biencoder=None):
     # routing signal -- whichever system you pick, the outcome is identical
     # -- so training on them would just be fitting noise.
     gap = aggregate["ndcg_bm25"] - aggregate["ndcg_semantic"]
-    decided = aggregate[gap.abs() >= epsilon].copy()
+    decided = aggregate[gap.abs() > epsilon].copy()
     decided["label"] = (decided["ndcg_bm25"] > decided["ndcg_semantic"]).map({
         True: "bm25",
         False: "semantic"
@@ -50,7 +50,7 @@ def generate_labels(queries_df, qrels_df, epsilon, bm25=None, biencoder=None):
 
 
 MSMARCO_DIR = Path("/data/collections/MSMARCO/passage")
-EPSILON = 0.000
+EPSILON = 0.005
 
 # name -> (queries file, qrels file, qrels separator, output parquet)
 #
