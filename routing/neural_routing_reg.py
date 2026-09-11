@@ -77,6 +77,52 @@ CHECKPOINTS_DIR = Path("./artifacts/finetuned")
 THRESHOLD_GRID = np.linspace(-0.20, 0.40, 61)
 
 
+class LengthPrior:
+    """
+    gap ~ a + b * log1p(number of words), fitted by least squares.
+
+    Query length is a real but weak predictor of the gap: measured on the
+    dev split it correlates -0.18 with the true gap, while the fine-tuned
+    regressor's own output correlates -0.51 with it. In other words the
+    network spends most of its capacity re-deriving length, and overweights
+    it roughly threefold -- at equal budget it then scores +0.0041 against
+    the +0.0039 of literally counting words.
+
+    Stratifying by length shows there IS something underneath: within the
+    long-query stratum the model still orders at rho +0.21 while length
+    there is actively misleading (-0.09). That signal never surfaces,
+    because the global length prior pushes every long query to the bottom
+    of the ranking, below the decision threshold.
+
+    Subtracting this prior from the target is what lets it surface. The
+    network is trained on the residual, so re-deriving length earns it
+    nothing, and at inference the two parts are added back: the prior keeps
+    contributing what it genuinely predicts. Two parameters, fitted on the
+    training split only, and carried inside the checkpoint.
+    """
+
+    def __init__(self, a=0.0, b=0.0):
+        self.a, self.b = float(a), float(b)
+
+    @staticmethod
+    def _x(queries):
+        return np.log1p([len(str(q).split()) for q in queries])
+
+    @classmethod
+    def fit(cls, queries, gap):
+        x = cls._x(queries)
+        if x.std() == 0:            # every query the same length: intercept only
+            return cls(float(np.mean(gap)), 0.0)
+        b, a = np.polyfit(x, np.asarray(gap, dtype=np.float64), 1)
+        return cls(a, b)
+
+    def __call__(self, queries):
+        return self.a + self.b * self._x(queries)
+
+    def __repr__(self):
+        return f"gap ~ {self.a:+.4f} {self.b:+.4f}*log1p(words)"
+
+
 class DistilBertGapRegressor(torch.nn.Module):
     """DistilBERT + mean pooling + a one-hidden-layer head emitting a single
     scalar: the predicted ndcg_bm25 - ndcg_semantic for that query.
@@ -199,7 +245,7 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
           encoder_lr=2e-5, head_lr=1e-3, hidden_dim=256, dropout=0.1,
           max_length=32, eval_every=500, warmup_ratio=0.06, huber_delta=0.15,
           decision_threshold=0.0, trainable_layers=None, out_path=None,
-          seed=42, verbose=True):
+          seed=42, verbose=True, residualize_length=False):
     """
     Fits the regressor, saves a torch checkpoint, and writes the
     per-validation history next to it as <stem>_history.csv.
@@ -226,8 +272,22 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     warn_if_filtered(gap_train, "training set")
     y_val = encode_labels(eval_df["label"]).to_numpy()
 
+    # With the prior on, the network is fitted to the residual and the
+    # prior is added back at every use. prior_val stays zero otherwise, so
+    # the whole of the code below is unchanged in the default case.
+    prior = LengthPrior.fit(train_df["query"], gap_train) if residualize_length else None
+    if prior is not None:
+        print(f"length prior fitted on train: {prior}")
+        target_train = gap_train - prior(train_df["query"])
+        prior_val = prior(eval_df["query"])
+        print(f"  residual target: sd {target_train.std():.4f} "
+              f"against {gap_train.std():.4f} of the raw gap")
+    else:
+        target_train = gap_train
+        prior_val = np.zeros(len(gap_val))
+
     collate = make_collate(tokenizer, max_length)
-    train_loader = DataLoader(GapDataset(train_df["query"], gap_train),
+    train_loader = DataLoader(GapDataset(train_df["query"], target_train),
                               batch_size=batch_size, shuffle=True,
                               collate_fn=collate, num_workers=4,
                               drop_last=len(train_df) > batch_size)
@@ -255,9 +315,16 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     history = []
 
     def validate():
-        pred_gap = predict(model, val_loader, device)
+        # What the head emits is the residual when the prior is on, so the
+        # loss -- the quantity the checkpoint is selected by -- is measured
+        # against the residual target, while every routing statistic uses
+        # the reconstructed gap, which is what the router actually decides
+        # on. With no prior the two coincide and nothing changes.
+        resid = predict(model, val_loader, device)
+        pred_gap = resid + prior_val
         val_loss = float(torch.nn.functional.huber_loss(
-            torch.from_numpy(pred_gap), torch.from_numpy(gap_val.astype(np.float32)),
+            torch.from_numpy(resid),
+            torch.from_numpy((gap_val - prior_val).astype(np.float32)),
             delta=huber_delta))
         mae = float(np.abs(pred_gap - gap_val).mean())
         rho = float(spearmanr(pred_gap, gap_val).statistic)
@@ -313,7 +380,11 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     torch.save({"state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
                 "model_path": model_path, "hidden_dim": hidden_dim,
                 "dropout": dropout, "max_length": max_length,
-                "threshold": decision_threshold}, out_path)
+                "threshold": decision_threshold,
+                # None for a plain run; [a, b] when the head predicts the
+                # residual and the prior has to be added back at inference.
+                "length_prior": None if prior is None else [prior.a, prior.b]},
+               out_path)
     print(f"checkpoint saved to {out_path}")
 
     history_df = pd.DataFrame(history)
@@ -342,6 +413,7 @@ class GapRouter:
         self.classes_ = np.array([0, 1])
         self._model = None
         self._tokenizer = None
+        self._prior = None
         self.max_length = 32
 
     @property
@@ -357,6 +429,10 @@ class GapRouter:
             self._model.to(self.device).eval()
             self._tokenizer = AutoTokenizer.from_pretrained(ckpt["model_path"])
             self.max_length = ckpt["max_length"]
+            # Absent in checkpoints written before --residualize-length
+            # existed, which is exactly the no-prior case.
+            lp = ckpt.get("length_prior")
+            self._prior = None if lp is None else LengthPrior(*lp)
             if self._threshold is None:
                 self._threshold = ckpt.get("threshold", 0.0)
         return self._model, self._tokenizer
@@ -369,7 +445,11 @@ class GapRouter:
     @torch.no_grad()
     def predict_gap(self, queries):
         """Predicted ndcg_bm25 - ndcg_semantic, in nDCG units. This is the
-        model's actual output; everything else here is derived from it."""
+        model's actual output; everything else here is derived from it.
+
+        When the checkpoint carries a length prior, the head emits only the
+        residual and the prior is added back here -- so callers always see
+        a full predicted gap and nothing downstream needs to know."""
         model, tokenizer = self._load()
         queries = [str(q) for q in queries]
         out = []
@@ -379,7 +459,8 @@ class GapRouter:
                             return_tensors="pt",
                             return_token_type_ids=False).to(self.device)
             out.append(model(**enc).float().cpu().numpy())
-        return np.concatenate(out)
+        pred = np.concatenate(out)
+        return pred if self._prior is None else pred + self._prior(queries)
 
     def predict(self, queries):
         return np.where(self.predict_gap(queries) > self.threshold, 0, 1)
@@ -438,6 +519,13 @@ def main():
                              "(default: the whole encoder; 0 freezes it entirely)")
     parser.add_argument("--max-train", type=int, default=None,
                         help="subsample the training set (smoke tests only)")
+    parser.add_argument("--residualize-length", action="store_true",
+                        help="fit gap ~ a + b*log1p(words) on train and train the "
+                             "network on the residual, adding the prior back at "
+                             "inference. Stops the head from spending its capacity "
+                             "re-deriving query length, which is what it does by "
+                             "default (its output correlates -0.51 with length "
+                             "against the -0.18 length itself earns)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
@@ -456,7 +544,7 @@ def main():
           warmup_ratio=args.warmup_ratio, huber_delta=args.huber_delta,
           decision_threshold=args.decision_threshold,
           trainable_layers=args.trainable_layers, out_path=args.out,
-          seed=args.seed)
+          seed=args.seed, residualize_length=args.residualize_length)
 
 
 if __name__ == "__main__":
