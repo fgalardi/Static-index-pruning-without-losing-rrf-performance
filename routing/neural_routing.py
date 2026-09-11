@@ -150,9 +150,12 @@ class NeuralRouter:
                 if {"ndcg_bm25", "ndcg_semantic"} <= set(eval_df.columns):
                     fit_kwargs["eval_gap"] = (eval_df["ndcg_bm25"]
                                               - eval_df["ndcg_semantic"]).to_numpy()
+                    # The constant the router's own nDCG is measured from:
+                    # every query it leaves alone scores exactly this.
+                    fit_kwargs["eval_baseline"] = float(eval_df["ndcg_semantic"].mean())
                 else:
                     print("the eval set has no ndcg_bm25 / ndcg_semantic columns, "
-                          "so the routing gain cannot be reported")
+                          "so the router's nDCG cannot be reported")
 
         self.head = head.fit(X, y, **fit_kwargs)
         Path(self.model_dir).parent.mkdir(parents=True, exist_ok=True)
@@ -201,8 +204,10 @@ def main():
     # Head hyper-parameters. Defaults match TorchMLPHead's own, so leaving
     # them alone reproduces the previous behaviour exactly.
     parser.add_argument("--select-on", default="loss", choices=SELECT_ON,
-                        help="what early stopping keeps: the lowest validation loss, or "
-                             "the highest routing gain (needs --dev with the ndcg columns)")
+                        help="what early stopping keeps: 'loss' the lowest validation "
+                             "loss, 'ndcg' the highest mean nDCG@10 of the router on "
+                             "--dev, averaged over the last few validations to damp a "
+                             "high-variance statistic (needs the ndcg columns)")
     parser.add_argument("--loss", default="bce", choices=LOSSES,
                         help="'bce' treats every query alike; 'weighted' weights "
                              "each one by |ndcg_bm25 - ndcg_semantic|, which is the "

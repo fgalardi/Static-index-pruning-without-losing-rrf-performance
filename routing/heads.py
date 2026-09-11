@@ -15,7 +15,26 @@ import numpy as np
 import torch
 
 # Selection criteria for the checkpoint kept by early stopping.
-SELECT_ON = ("loss", "gain")
+SELECT_ON = ("loss", "ndcg")
+
+# How many consecutive validations "ndcg" averages before comparing.
+#
+# The router's nDCG on the validation split is the objective, but it is a
+# high-variance statistic: it depends only on the queries that cross the
+# decision threshold, a few dozen out of a few hundred, so each measurement
+# carries a standard error around 0.004. Taking the maximum over ~26
+# validations of a run therefore picks the luckiest measurement, not the
+# best model, and inflates the reported value by roughly 2.5 standard
+# errors.
+#
+# The true quality of adjacent checkpoints is nearly identical while the
+# measurement noise is independent, so averaging three consecutive
+# validations is close to measuring the same model three times: the signal
+# survives, the noise divides by sqrt(3), and the inflation roughly halves.
+# It does not remove the bias -- only selecting on the loss does that, being
+# an average over every validation query rather than a sum over the diverted
+# ones.
+SMOOTH_WINDOW = 3
 
 # Training objectives.
 #   "bce"      -- plain cross-entropy: every query counts the same, whether
@@ -177,16 +196,22 @@ def plot_diagnostics(history, train, val, path, title=""):
     print(f"  diagnostics written to {path}", flush=True)
 
 
-def validation_metrics(pred, y_true, gap=None):
+def validation_metrics(pred, y_true, gap=None, baseline=None):
     """Per-epoch validation summary. Class 0 is bm25, 1 is semantic.
 
-    :param gap: ndcg_bm25 - ndcg_semantic per validation query. When given,
-        `gain` is the nDCG this router wins over always-semantic, per query.
-        Every query left with the dense retriever contributes nothing -- the
-        baseline would send it there anyway -- so only the ones diverted to
-        BM25 count, each for its own gap. That makes `gain` the objective
-        itself rather than a proxy for it, which is why it is worth
-        selecting on.
+    :param gap: ndcg_bm25 - ndcg_semantic per validation query.
+    :param baseline: mean ndcg_semantic over the same queries.
+
+    With both, `ndcg` is the router's own mean nDCG@10 on the split:
+
+        mean_i [ ndcg_bm25_i if diverted else ndcg_semantic_i ]
+            = mean(ndcg_semantic) + sum over the diverted of gap_i / n
+
+    which is why it costs nothing to compute -- no retrieval is re-run, the
+    two per-query columns are already in the labelled parquet -- and why it
+    is exact rather than an estimate: the router picks one arm wholesale, so
+    its ranking IS that arm's ranking and that query's nDCG was already
+    measured.
     """
     pred = np.asarray(pred)
     y_true = np.asarray(y_true)
@@ -199,8 +224,8 @@ def validation_metrics(pred, y_true, gap=None):
         "routed": n_routed,
         "precision_bm25": tp / n_routed if n_routed else float("nan"),
         "recall_bm25": tp / n_bm25 if n_bm25 else float("nan"),
-        "gain": float(np.asarray(gap, dtype=float)[routed].sum() / len(pred))
-                if gap is not None else float("nan"),
+        "ndcg": (float(baseline + np.asarray(gap, dtype=float)[routed].sum() / len(pred))
+                 if gap is not None and baseline is not None else float("nan")),
     }
 
 
@@ -265,7 +290,8 @@ class TorchMLPHead:
             torch.nn.Linear(self.hidden_dim, out_dim),
         )
 
-    def fit(self, X, y, eval_set=None, eval_gap=None, train_gap=None):
+    def fit(self, X, y, eval_set=None, eval_gap=None, train_gap=None,
+            eval_baseline=None):
         """
         :param eval_set: (X_val, y_val) to early-stop on, instead of a slice
             of the training data. This matters whenever the training set is
@@ -317,11 +343,12 @@ class TorchMLPHead:
             if eval_gap is None:
                 eval_gap = gap_val
 
-        select_gain = self.select_on == "gain"
-        if select_gain and eval_gap is None:
-            print("  select_on='gain' needs eval_gap; falling back to the loss",
-                  flush=True)
-            select_gain = False
+        select_ndcg = self.select_on == "ndcg"
+        if select_ndcg and (eval_gap is None or eval_baseline is None):
+            print("  select_on='ndcg' needs eval_gap and eval_baseline; "
+                  "falling back to the loss", flush=True)
+            select_ndcg = False
+        ndcg_seen = []          # for the moving average, see SMOOTH_WINDOW
 
         device = self.device
         Xt = torch.from_numpy(X_train).to(device)
@@ -382,7 +409,8 @@ class TorchMLPHead:
                 # losses would NOT be comparable to val_loss: it is computed
                 # with dropout active and while the weights are still moving.
                 train_loss = loss_fn(self.model_(Xt), yt, wt).item()
-            stats = validation_metrics(pred, y_val, eval_gap)
+            stats = validation_metrics(pred, y_val, eval_gap, eval_baseline)
+            ndcg_seen.append(stats["ndcg"])
             history["epoch"].append(epoch + 1)
             history["train_loss"].append(train_loss)
             history["val_loss"].append(val_loss)
@@ -393,9 +421,14 @@ class TorchMLPHead:
                       f"acc {stats['accuracy']:.3f}  routed {stats['routed']:>5}  "
                       f"P(bm25) {stats['precision_bm25']:.3f}  "
                       f"R(bm25) {stats['recall_bm25']:.3f}  "
-                      f"gain {stats['gain']:+.4f}", flush=True)
+                      f"ndcg {stats['ndcg']:.4f}", flush=True)
 
-            score = stats["gain"] if select_gain else -val_loss
+            # The score is the mean of the last SMOOTH_WINDOW validations,
+            # while the checkpoint kept is the model at the LAST of them.
+            # Adjacent checkpoints differ little, which is the assumption the
+            # smoothing rests on in the first place.
+            score = (float(np.mean(ndcg_seen[-SMOOTH_WINDOW:])) if select_ndcg
+                     else -val_loss)
             if score > best_score + 1e-4:
                 best_score, bad_epochs = score, 0
                 history["best_epoch"] = epoch + 1

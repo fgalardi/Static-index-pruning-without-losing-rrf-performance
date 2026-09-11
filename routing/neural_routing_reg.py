@@ -38,8 +38,9 @@ hardest.
 Expect a terrible R^2, and do not read it as failure. Routing does not need
 an accurate gap, it needs the right SIGN where the gap is large; a model
 that explains little variance can still gain if its errors sit on the
-near-ties, where they cost nothing. Judge this on `gain`, exactly as the
-classifiers had to be judged on `gain` rather than accuracy.
+near-ties, where they cost nothing. Judge this on the router's own mean
+nDCG@10, exactly as the classifiers had to be judged on it rather than on
+accuracy.
 
 Usage:
     python -m routing.neural_routing_reg --dev ./labeled_queries_dev.parquet
@@ -63,7 +64,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.feature_groups import ID2LABEL, encode_labels
 # Same gain / precision / recall summary the other two routers print, so all
 # three are read off the same scale.
-from routing.heads import validation_metrics
+from routing.heads import SELECT_ON, SMOOTH_WINDOW, validation_metrics
 # Shared with the classification router on purpose: the sentence vector must
 # be formed identically or the comparison measures pooling, not the target.
 from routing.neural_routing_full import MODEL_PATH, mean_pool
@@ -231,25 +232,29 @@ def warn_if_filtered(gap, name):
         print(f"{name}: smallest |gap| {smallest:.4g}, near-ties present")
 
 
-def routing_metrics(pred_gap, y_true, gap, threshold):
+def routing_metrics(pred_gap, y_true, gap, threshold, baseline=None):
     """The same summary the classifiers report. A query is diverted to BM25
     when its predicted gap exceeds the threshold, so `pred` is 0 (bm25)
     there and 1 (semantic) elsewhere -- the encoding validation_metrics
-    expects."""
+    expects.
+
+    :param baseline: mean ndcg_semantic over these queries, which turns the
+        summary's routing figure into the router's own mean nDCG@10."""
     pred = np.where(np.asarray(pred_gap) > threshold, 0, 1)
-    return validation_metrics(pred, y_true, gap)
+    return validation_metrics(pred, y_true, gap, baseline)
 
 
-def best_on_grid(pred_gap, gap, grid=THRESHOLD_GRID):
-    """Highest gain per query reachable by moving the threshold, and where.
+def best_on_grid(pred_gap, gap, baseline=0.0, grid=THRESHOLD_GRID):
+    """Highest mean nDCG@10 reachable by moving the threshold, and where.
     Diagnostic only: it peeks at the labels of the split it is computed on."""
     pred_gap = np.asarray(pred_gap)
-    gains = np.array([gap[pred_gap > t].sum() / len(gap) for t in grid])
-    i = int(gains.argmax())
-    return float(grid[i]), float(gains[i])
+    vals = np.array([baseline + gap[pred_gap > t].sum() / len(gap) for t in grid])
+    i = int(vals.argmax())
+    return float(grid[i]), float(vals[i])
 
 
-def plot_gap_diagnostics(history, train, val, threshold, path, title=""):
+def plot_gap_diagnostics(history, train, val, threshold, baseline, path,
+                         best_step=None, title=""):
     """
     Six panels for a REGRESSOR, not a transcription of the classifier's
     figure.
@@ -284,8 +289,11 @@ def plot_gap_diagnostics(history, train, val, threshold, path, title=""):
     if "train_huber" in h:
         ax[0, 0].plot(h.step, h.train_huber, color="tab:blue", label="train (probe)")
     ax[0, 0].plot(h.step, h.val_huber, color="tab:orange", label="val")
-    best_step = int(h.loc[h.val_huber.idxmin(), "step"])
-    ax[0, 0].axvline(best_step, ls="--", c="grey", lw=1, label=f"checkpoint (step {best_step})")
+    # Marked from the step the run actually kept, not re-derived from the
+    # loss: with --select-on ndcg the two are different.
+    if best_step is not None:
+        ax[0, 0].axvline(best_step, ls="--", c="grey", lw=1,
+                         label=f"checkpoint (step {best_step})")
     ax[0, 0].set_xlabel("step")
     ax[0, 0].set_ylabel("Huber")
     ax[0, 0].set_title("loss", fontsize=10)
@@ -329,17 +337,19 @@ def plot_gap_diagnostics(history, train, val, threshold, path, title=""):
     # predictions are shrunk into a narrow band, and a grid chosen in
     # advance can miss it almost entirely.
     grid = np.linspace(np.min(pred_va), np.max(pred_va), 300)
-    gains = np.array([np.asarray(gap_va)[np.asarray(pred_va) > t].sum() / len(gap_va)
-                      for t in grid])
-    ax[1, 0].plot(grid, gains, color="tab:green")
-    ax[1, 0].axhline(0, c="grey", lw=1)
+    vals = np.array([baseline + np.asarray(gap_va)[np.asarray(pred_va) > t].sum()
+                     / len(gap_va) for t in grid])
+    ax[1, 0].plot(grid, vals, color="tab:green")
+    # The always-semantic line: below it the router is worse than not routing.
+    ax[1, 0].axhline(baseline, c="grey", lw=1, ls=":",
+                     label=f"solo denso {baseline:.4f}")
     ax[1, 0].axvline(threshold, c="tab:red", lw=1.2,
-                     label=f"configurata {threshold:+.3f} -> {gains[np.argmin(np.abs(grid - threshold))]:+.4f}")
-    ax[1, 0].axvline(grid[gains.argmax()], ls="--", c="grey", lw=1,
-                     label=f"migliore {grid[gains.argmax()]:+.3f} -> {gains.max():+.4f}")
+                     label=f"configurata {threshold:+.3f} -> {vals[np.argmin(np.abs(grid - threshold))]:.4f}")
+    ax[1, 0].axvline(grid[vals.argmax()], ls="--", c="grey", lw=1,
+                     label=f"migliore {grid[vals.argmax()]:+.3f} -> {vals.max():.4f}")
     ax[1, 0].set_xlabel("soglia decisionale")
-    ax[1, 0].set_ylabel("gain nDCG@10 per query")
-    ax[1, 0].set_title("gain al variare del punto operativo (val)", fontsize=10)
+    ax[1, 0].set_ylabel("nDCG@10 medio del router")
+    ax[1, 0].set_title("nDCG al variare del punto operativo (val)", fontsize=10)
     ax[1, 0].legend(fontsize=8)
 
     # --- 5. confusion matrix at the shipped threshold --------------------
@@ -365,7 +375,8 @@ def plot_gap_diagnostics(history, train, val, threshold, path, title=""):
               f"gap veri in   [{g.min():+.4f}, {g.max():+.4f}]",
               "",
               f"dirottate {int(routed.sum())} di {len(p)} ({routed.mean():.1%})",
-              f"gain {g[routed].sum() / len(g):+.4f}"]
+              f"nDCG del router {baseline + g[routed].sum() / len(g):.4f}",
+              f"solo denso      {baseline:.4f}"]
     ax[1, 2].text(0, 1, "\n".join(lines), va="top", ha="left", fontsize=10,
                   family="monospace", transform=ax[1, 2].transAxes)
 
@@ -395,7 +406,7 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
           max_length=32, eval_every=500, warmup_ratio=0.06, huber_delta=0.15,
           decision_threshold=0.0, trainable_layers=None, out_path=None,
           seed=42, verbose=True, head_kind="mlp", n_centers=64,
-          plot_path=None, train_probe=500):
+          plot_path=None, train_probe=500, select_on="loss"):
     """
     Fits the regressor, saves a torch checkpoint, and writes the
     per-validation history next to it as <stem>_history.csv.
@@ -437,6 +448,12 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     # that a few hundred queries already trace.
     probe_idx = np.random.default_rng(seed).permutation(len(train_df))[:train_probe]
     gap_probe = gap_train[probe_idx]
+
+    # Every query the router leaves alone scores exactly this, so it is the
+    # constant the router's own mean nDCG@10 is measured from:
+    #   ndcg_router = baseline + sum over the diverted of gap_i / n
+    baseline = float(eval_df["ndcg_semantic"].mean())
+    print(f"dev baseline (always-semantic) nDCG@10 {baseline:.4f}")
     probe_loader = DataLoader(
         GapDataset(train_df["query"].iloc[probe_idx], gap_probe),
         batch_size=256, shuffle=False, collate_fn=collate)
@@ -457,7 +474,14 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     scheduler = get_linear_schedule_with_warmup(
         optimizer, int(total_steps * warmup_ratio), total_steps)
 
-    best_loss, best_state, step = float("inf"), None, 0
+    # "loss" keeps the lowest validation Huber; "ndcg" keeps the highest mean
+    # nDCG@10 of the router on dev, averaged over the last SMOOTH_WINDOW
+    # validations. The loss is an average over every dev query and so is
+    # measured well; the nDCG depends only on the queries that cross the
+    # threshold and is not, which is what the smoothing is for.
+    select_ndcg = select_on == "ndcg"
+    best_score, best_state, step, best_step = -float("inf"), None, 0, None
+    ndcg_seen = []
     out_path = Path(out_path or CHECKPOINTS_DIR / "router_gap_reg.pt")
     history = []
 
@@ -468,12 +492,12 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
             delta=huber_delta))
         mae = float(np.abs(pred_gap - gap_val).mean())
         rho = float(spearmanr(pred_gap, gap_val).statistic)
-        stats = routing_metrics(pred_gap, y_val, gap_val, decision_threshold)
-        t_best, gain_best = best_on_grid(pred_gap, gap_val)
+        stats = routing_metrics(pred_gap, y_val, gap_val, decision_threshold, baseline)
+        t_best, ndcg_best = best_on_grid(pred_gap, gap_val, baseline)
         train_loss = float(torch.nn.functional.huber_loss(
             torch.from_numpy(predict(model, probe_loader, device)),
             torch.from_numpy(gap_probe.astype(np.float32)), delta=huber_delta))
-        return val_loss, mae, rho, stats, t_best, gain_best, train_loss
+        return val_loss, mae, rho, stats, t_best, ndcg_best, train_loss
 
     for epoch in range(epochs):
         for batch in train_loader:
@@ -492,32 +516,35 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
             step += 1
 
             if step % eval_every == 0:
-                val_loss, mae, rho, stats, t_best, gain_best, train_loss = validate()
+                val_loss, mae, rho, stats, t_best, ndcg_best, train_loss = validate()
                 history.append({"step": step, "epoch": epoch + 1,
                                 "train_huber": train_loss,
                                 "val_huber": val_loss, "mae": mae, "spearman": rho,
                                 "threshold": decision_threshold, **stats,
-                                "best_threshold": t_best, "best_gain": gain_best})
+                                "best_threshold": t_best, "best_ndcg": ndcg_best})
                 if verbose:
                     print(f"  step {step:6d}  huber {val_loss:.4f}  MAE {mae:.4f}  "
                           f"rho {rho:+.3f}  routed {stats['routed']:>5}  "
                           f"P(bm25) {stats['precision_bm25']:.3f}  "
-                          f"gain {stats['gain']:+.4f}  |  best {gain_best:+.4f} "
+                          f"ndcg {stats['ndcg']:.4f}  |  best {ndcg_best:.4f} "
                           f"@ t={t_best:+.3f}", flush=True)
-                if val_loss < best_loss - 1e-5:
-                    best_loss = val_loss
+                ndcg_seen.append(stats["ndcg"])
+                score = (float(np.mean(ndcg_seen[-SMOOTH_WINDOW:])) if select_ndcg
+                         else -val_loss)
+                if score > best_score + 1e-5:
+                    best_score, best_step = score, step
                     best_state = {k: v.detach().cpu().clone()
                                   for k, v in model.state_dict().items()}
 
     if best_state is None:
-        val_loss, mae, rho, stats, t_best, gain_best, train_loss = validate()
+        val_loss, mae, rho, stats, t_best, ndcg_best, train_loss = validate()
         history.append({"step": step, "epoch": epochs,
                         "train_huber": train_loss, "val_huber": val_loss,
                         "mae": mae, "spearman": rho,
                         "threshold": decision_threshold, **stats,
-                        "best_threshold": t_best, "best_gain": gain_best})
+                        "best_threshold": t_best, "best_ndcg": ndcg_best})
         print(f"  final  huber {val_loss:.4f}  MAE {mae:.4f}  rho {rho:+.3f}  "
-              f"routed {stats['routed']}  gain {stats['gain']:+.4f}", flush=True)
+              f"routed {stats['routed']}  ndcg {stats['ndcg']:.4f}", flush=True)
     else:
         model.load_state_dict(best_state)
 
@@ -536,7 +563,8 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
             history,
             train=(gap_probe, predict(model, probe_loader, device)),
             val=(gap_val, predict(model, val_loader, device)),
-            threshold=decision_threshold, path=plot_path,
+            threshold=decision_threshold, baseline=baseline, path=plot_path,
+            best_step=best_step,
             title=f"gap router  head={head_kind} layers={trainable_layers} "
                   f"bs={batch_size} delta={huber_delta} lr={encoder_lr}/{head_lr}")
 
@@ -672,6 +700,10 @@ def main():
                              "'rbf' with localized units around learned prototypes")
     parser.add_argument("--rbf-centers", type=int, default=64,
                         help="number of radial units; ignored by --head mlp")
+    parser.add_argument("--select-on", default="loss", choices=SELECT_ON,
+                        help="which checkpoint to keep: 'loss' the lowest validation "
+                             "Huber, 'ndcg' the highest mean nDCG@10 of the router on "
+                             "--dev, averaged over the last few validations")
     parser.add_argument("--plot", default=None,
                         help="where to write the diagnostics figure (default: "
                              "artifacts/plots/<checkpoint name>.png)")
@@ -705,7 +737,8 @@ def main():
           decision_threshold=args.decision_threshold,
           trainable_layers=args.trainable_layers, out_path=args.out,
           seed=args.seed, head_kind=args.head, n_centers=args.rbf_centers,
-          plot_path=plot_path, train_probe=args.train_probe)
+          plot_path=plot_path, train_probe=args.train_probe,
+          select_on=args.select_on)
 
 
 if __name__ == "__main__":
