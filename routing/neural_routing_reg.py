@@ -249,6 +249,133 @@ def best_on_grid(pred_gap, gap, grid=THRESHOLD_GRID):
     return float(grid[i]), float(gains[i])
 
 
+def plot_gap_diagnostics(history, train, val, threshold, path, title=""):
+    """
+    Six panels for a REGRESSOR, not a transcription of the classifier's
+    figure.
+
+    :param train/val: (true gap, predicted gap) from the RESTORED
+        checkpoint. `train` is the fixed probe subsample, not the whole
+        training set.
+
+    The panel that earns its place is the scatter. A classifier can only
+    show you whether it got the side right; a regressor predicts a
+    magnitude, so plotting predicted against true shows at a glance the
+    shrinkage towards the mean (the cloud is squashed into a fraction of
+    the vertical range), which quadrant the errors fall in, and whether
+    the queries it misses are the ones with something at stake. The four
+    quadrants ARE the confusion matrix, with the magnitudes still visible.
+
+    Exact ties are dropped from ROC and the confusion matrix: sign(0) is
+    not a class. They stay in the loss and in the gain, where they belong.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from sklearn.metrics import roc_auc_score, roc_curve
+
+    from routing.heads import _confusion_panel
+
+    (gap_tr, pred_tr), (gap_va, pred_va) = train, val
+    fig, ax = plt.subplots(2, 3, figsize=(17, 9.5))
+
+    # --- 1. loss ---------------------------------------------------------
+    h = pd.DataFrame(history)
+    if "train_huber" in h:
+        ax[0, 0].plot(h.step, h.train_huber, color="tab:blue", label="train (probe)")
+    ax[0, 0].plot(h.step, h.val_huber, color="tab:orange", label="val")
+    best_step = int(h.loc[h.val_huber.idxmin(), "step"])
+    ax[0, 0].axvline(best_step, ls="--", c="grey", lw=1, label=f"checkpoint (step {best_step})")
+    ax[0, 0].set_xlabel("step")
+    ax[0, 0].set_ylabel("Huber")
+    ax[0, 0].set_title("loss", fontsize=10)
+    ax[0, 0].legend(fontsize=8)
+
+    # --- 2. predicted vs true -------------------------------------------
+    ax[0, 1].scatter(pred_va, gap_va, s=14, alpha=.55, color="tab:orange", label="val")
+    lim = max(abs(np.asarray(gap_va)).max(), 1e-6)
+    # Nearly flat once the axes are scaled to their own data, and that IS
+    # the message: a calibrated model would put the points on it.
+    ax[0, 1].plot([-lim, lim], [-lim, lim], ls=":", c="grey", lw=1,
+                  label="identita (dove starebbe\nun modello calibrato)")
+    ax[0, 1].axvline(threshold, c="tab:red", lw=1.2, label=f"soglia {threshold:+.3f}")
+    ax[0, 1].axhline(0, c="grey", lw=1)
+    ax[0, 1].set_xlim(np.min(pred_va) - 0.01, np.max(pred_va) + 0.01)
+    ax[0, 1].set_xlabel("gap predetto")
+    ax[0, 1].set_ylabel("gap vero")
+    ax[0, 1].set_title("predetto vs vero: a destra della linea rossa\n"
+                       "vengono dirottate, sopra lo zero doveva accadere", fontsize=10)
+    ax[0, 1].legend(fontsize=8)
+
+    # --- 3. ROC ----------------------------------------------------------
+    for name, (g, p), color in (("train", (gap_tr, pred_tr), "tab:blue"),
+                                ("val", (gap_va, pred_va), "tab:orange")):
+        g, p = np.asarray(g), np.asarray(p)
+        nz = g != 0
+        if nz.sum() < 3 or len(np.unique(g[nz] > 0)) < 2:
+            continue
+        y = (g[nz] > 0).astype(int)
+        fpr, tpr, _ = roc_curve(y, p[nz])
+        ax[0, 2].plot(fpr, tpr, color=color,
+                      label=f"{name} AUC {roc_auc_score(y, p[nz]):.3f} (n={nz.sum()})")
+    ax[0, 2].plot([0, 1], [0, 1], ls=":", c="grey", lw=1, label="caso")
+    ax[0, 2].set_xlabel("FPR")
+    ax[0, 2].set_ylabel("TPR")
+    ax[0, 2].set_title("ROC (positivo = vince bm25)", fontsize=10)
+    ax[0, 2].legend(fontsize=8)
+
+    # --- 4. gain as a function of the threshold --------------------------
+    # A grid spanning the PREDICTIONS, not the fixed THRESHOLD_GRID: the
+    # predictions are shrunk into a narrow band, and a grid chosen in
+    # advance can miss it almost entirely.
+    grid = np.linspace(np.min(pred_va), np.max(pred_va), 300)
+    gains = np.array([np.asarray(gap_va)[np.asarray(pred_va) > t].sum() / len(gap_va)
+                      for t in grid])
+    ax[1, 0].plot(grid, gains, color="tab:green")
+    ax[1, 0].axhline(0, c="grey", lw=1)
+    ax[1, 0].axvline(threshold, c="tab:red", lw=1.2,
+                     label=f"configurata {threshold:+.3f} -> {gains[np.argmin(np.abs(grid - threshold))]:+.4f}")
+    ax[1, 0].axvline(grid[gains.argmax()], ls="--", c="grey", lw=1,
+                     label=f"migliore {grid[gains.argmax()]:+.3f} -> {gains.max():+.4f}")
+    ax[1, 0].set_xlabel("soglia decisionale")
+    ax[1, 0].set_ylabel("gain nDCG@10 per query")
+    ax[1, 0].set_title("gain al variare del punto operativo (val)", fontsize=10)
+    ax[1, 0].legend(fontsize=8)
+
+    # --- 5. confusion matrix at the shipped threshold --------------------
+    g, p = np.asarray(gap_va), np.asarray(pred_va)
+    nz = g != 0
+    _confusion_panel(ax[1, 1], np.where(g[nz] > 0, 0, 1),
+                     np.where(p[nz] > threshold, 0, 1), "val, alla soglia configurata")
+
+    # --- 6. numbers ------------------------------------------------------
+    ax[1, 2].axis("off")
+    routed = p > threshold
+    lines = [title, ""]
+    for name, gg, pp in (("train (probe)", np.asarray(gap_tr), np.asarray(pred_tr)),
+                         ("val", g, p)):
+        m = gg != 0
+        auc = (roc_auc_score((gg[m] > 0).astype(int), pp[m])
+               if m.sum() > 2 and len(np.unique(gg[m] > 0)) == 2 else float("nan"))
+        lines += [f"{name}: n={len(gg)}  pareggi={int((gg == 0).sum())}",
+                  f"   AUC      {auc:.3f}",
+                  f"   spearman {spearmanr(pp, gg).statistic:+.3f}",
+                  f"   MAE      {np.abs(pp - gg).mean():.4f}", ""]
+    lines += [f"predizioni in [{p.min():+.4f}, {p.max():+.4f}]",
+              f"gap veri in   [{g.min():+.4f}, {g.max():+.4f}]",
+              "",
+              f"dirottate {int(routed.sum())} di {len(p)} ({routed.mean():.1%})",
+              f"gain {g[routed].sum() / len(g):+.4f}"]
+    ax[1, 2].text(0, 1, "\n".join(lines), va="top", ha="left", fontsize=10,
+                  family="monospace", transform=ax[1, 2].transAxes)
+
+    fig.tight_layout()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+    print(f"  diagnostics written to {path}", flush=True)
+
+
 @torch.no_grad()
 def predict(model, loader, device):
     """Predicted gaps for a whole loader, plus the mean Huber loss."""
@@ -267,7 +394,8 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
           encoder_lr=2e-5, head_lr=1e-3, hidden_dim=256, dropout=0.1,
           max_length=32, eval_every=500, warmup_ratio=0.06, huber_delta=0.15,
           decision_threshold=0.0, trainable_layers=None, out_path=None,
-          seed=42, verbose=True, head_kind="mlp", n_centers=64):
+          seed=42, verbose=True, head_kind="mlp", n_centers=64,
+          plot_path=None, train_probe=500):
     """
     Fits the regressor, saves a torch checkpoint, and writes the
     per-validation history next to it as <stem>_history.csv.
@@ -303,6 +431,16 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     val_loader = DataLoader(GapDataset(eval_df["query"], gap_val),
                             batch_size=256, shuffle=False, collate_fn=collate)
 
+    # A FIXED subsample of the training set, drawn once, for the train-side
+    # loss curve and ROC. Running the whole training set through the encoder
+    # at every validation would multiply the cost of the run for a curve
+    # that a few hundred queries already trace.
+    probe_idx = np.random.default_rng(seed).permutation(len(train_df))[:train_probe]
+    gap_probe = gap_train[probe_idx]
+    probe_loader = DataLoader(
+        GapDataset(train_df["query"].iloc[probe_idx], gap_probe),
+        batch_size=256, shuffle=False, collate_fn=collate)
+
     # Huber, not MSE: the large-|gap| examples are the ones that matter for
     # the gain, but they are also where a single missing judgement swings the
     # target by a lot. Huber keeps their influence linear instead of squared.
@@ -332,7 +470,10 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
         rho = float(spearmanr(pred_gap, gap_val).statistic)
         stats = routing_metrics(pred_gap, y_val, gap_val, decision_threshold)
         t_best, gain_best = best_on_grid(pred_gap, gap_val)
-        return val_loss, mae, rho, stats, t_best, gain_best
+        train_loss = float(torch.nn.functional.huber_loss(
+            torch.from_numpy(predict(model, probe_loader, device)),
+            torch.from_numpy(gap_probe.astype(np.float32)), delta=huber_delta))
+        return val_loss, mae, rho, stats, t_best, gain_best, train_loss
 
     for epoch in range(epochs):
         for batch in train_loader:
@@ -351,8 +492,9 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
             step += 1
 
             if step % eval_every == 0:
-                val_loss, mae, rho, stats, t_best, gain_best = validate()
+                val_loss, mae, rho, stats, t_best, gain_best, train_loss = validate()
                 history.append({"step": step, "epoch": epoch + 1,
+                                "train_huber": train_loss,
                                 "val_huber": val_loss, "mae": mae, "spearman": rho,
                                 "threshold": decision_threshold, **stats,
                                 "best_threshold": t_best, "best_gain": gain_best})
@@ -368,8 +510,9 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
                                   for k, v in model.state_dict().items()}
 
     if best_state is None:
-        val_loss, mae, rho, stats, t_best, gain_best = validate()
-        history.append({"step": step, "epoch": epochs, "val_huber": val_loss,
+        val_loss, mae, rho, stats, t_best, gain_best, train_loss = validate()
+        history.append({"step": step, "epoch": epochs,
+                        "train_huber": train_loss, "val_huber": val_loss,
                         "mae": mae, "spearman": rho,
                         "threshold": decision_threshold, **stats,
                         "best_threshold": t_best, "best_gain": gain_best})
@@ -385,6 +528,17 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
                 "threshold": decision_threshold,
                 "head_kind": head_kind, "n_centers": n_centers}, out_path)
     print(f"checkpoint saved to {out_path}")
+
+    if plot_path:
+        # Predictions from the RESTORED checkpoint, so every panel describes
+        # the model that was just saved rather than the last epoch's.
+        plot_gap_diagnostics(
+            history,
+            train=(gap_probe, predict(model, probe_loader, device)),
+            val=(gap_val, predict(model, val_loader, device)),
+            threshold=decision_threshold, path=plot_path,
+            title=f"gap router  head={head_kind} layers={trainable_layers} "
+                  f"bs={batch_size} delta={huber_delta} lr={encoder_lr}/{head_lr}")
 
     history_df = pd.DataFrame(history)
     history_path = out_path.with_name(out_path.stem + "_history.csv")
@@ -518,6 +672,14 @@ def main():
                              "'rbf' with localized units around learned prototypes")
     parser.add_argument("--rbf-centers", type=int, default=64,
                         help="number of radial units; ignored by --head mlp")
+    parser.add_argument("--plot", default=None,
+                        help="where to write the diagnostics figure (default: "
+                             "artifacts/plots/<checkpoint name>.png)")
+    parser.add_argument("--no-plot", action="store_true")
+    parser.add_argument("--train-probe", type=int, default=500,
+                        help="training queries used for the train-side loss curve "
+                             "and ROC; the whole set at every validation would "
+                             "dominate the run's cost")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
@@ -529,6 +691,12 @@ def main():
     eval_df = pd.read_parquet(args.dev)
     print(f"train {len(train_df)} / dev {len(eval_df)} queries")
 
+    # Derived from the checkpoint name, so two runs written to different
+    # --out values do not overwrite each other's figure.
+    stem = Path(args.out).stem if args.out else "router_gap_reg"
+    plot_path = None if args.no_plot else (
+        args.plot or str(Path("./artifacts/plots") / f"{stem}.png"))
+
     train(train_df, eval_df, model_path=args.model_path, epochs=args.epochs,
           batch_size=args.batch_size, encoder_lr=args.encoder_lr,
           head_lr=args.head_lr, hidden_dim=args.hidden_dim, dropout=args.dropout,
@@ -536,7 +704,8 @@ def main():
           warmup_ratio=args.warmup_ratio, huber_delta=args.huber_delta,
           decision_threshold=args.decision_threshold,
           trainable_layers=args.trainable_layers, out_path=args.out,
-          seed=args.seed, head_kind=args.head, n_centers=args.rbf_centers)
+          seed=args.seed, head_kind=args.head, n_centers=args.rbf_centers,
+          plot_path=plot_path, train_probe=args.train_probe)
 
 
 if __name__ == "__main__":
