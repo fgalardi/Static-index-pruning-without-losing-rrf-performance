@@ -76,51 +76,62 @@ CHECKPOINTS_DIR = Path("./artifacts/finetuned")
 # on a split that is not the one you report on.
 THRESHOLD_GRID = np.linspace(-0.20, 0.40, 61)
 
+HEAD_KINDS = ("mlp", "rbf")
 
-class LengthPrior:
+
+class RBFHead(torch.nn.Module):
     """
-    gap ~ a + b * log1p(number of words), fitted by least squares.
+    Radial basis head: k localized units instead of hyperplanes.
 
-    Query length is a real but weak predictor of the gap: measured on the
-    dev split it correlates -0.18 with the true gap, while the fine-tuned
-    regressor's own output correlates -0.51 with it. In other words the
-    network spends most of its capacity re-deriving length, and overweights
-    it roughly threefold -- at equal budget it then scores +0.0041 against
-    the +0.0039 of literally counting words.
+        phi_j(x) = exp(-gamma_j * ||x - c_j||^2),   out = w . phi + b
 
-    Stratifying by length shows there IS something underneath: within the
-    long-query stratum the model still orders at rho +0.21 while length
-    there is actively misleading (-0.09). That signal never surfaces,
-    because the global length prior pushes every long query to the bottom
-    of the ranking, below the decision threshold.
+    An MLP splits the space with hyperplanes and is global -- every unit
+    answers about a whole half-space. An RBF is local: each unit answers
+    "is this query near this prototype?". If the routing signal lives in a
+    few pockets of the embedding space rather than along a few directions,
+    this is the better shape, which is the only reason to try it.
 
-    Subtracting this prior from the target is what lets it surface. The
-    network is trained on the residual, so re-deriving length earns it
-    nothing, and at inference the two parts are added back: the prior keeps
-    contributing what it genuinely predicts. Two parameters, fitted on the
-    training split only, and carried inside the checkpoint.
+    Both the input and the centres are L2-normalised, so
+
+        ||x_hat - c_hat||^2 = 2 - 2 cos(x, c)
+
+    and the units respond to DIRECTION, not magnitude. That normalisation
+    is not cosmetic: in 768 dimensions raw Euclidean distances concentrate
+    -- everything is roughly equidistant from everything -- so unnormalised
+    units would all fire almost identically and the head would collapse to
+    a constant. On the sphere the squared distance is bounded in [0, 4] and
+    gamma has a meaning that does not depend on the embedding's scale,
+    which also survives the encoder being fine-tuned underneath.
+
+    gamma is learned per centre (as its log, so it stays positive) because
+    the right width is not knowable in advance and certainly not uniform.
+    Its INITIAL value is not arbitrary though. Even on the sphere the
+    squared distances concentrate: in 768 dimensions they sit in roughly
+    [1.7, 2.3] instead of spanning [0, 4]. Since the spread of exp(-g*d2)
+    across queries goes like g*exp(-g*E[d2])*sd(d2), and E[d2] is about 2,
+    it peaks at g = 0.5 -- measured, not guessed. Starting at g = 1 already
+    halves the differentiation between queries, and by g = 4 every unit
+    fires identically and the head is a constant.
     """
 
-    def __init__(self, a=0.0, b=0.0):
-        self.a, self.b = float(a), float(b)
+    INIT_LOG_GAMMA = -0.693      # log(0.5)
 
-    @staticmethod
-    def _x(queries):
-        return np.log1p([len(str(q).split()) for q in queries])
+    def __init__(self, dim, n_centers=64, dropout=0.1):
+        super().__init__()
+        self.centers = torch.nn.Parameter(torch.randn(n_centers, dim))
+        self.log_gamma = torch.nn.Parameter(
+            torch.full((n_centers,), self.INIT_LOG_GAMMA))
+        self.dropout = torch.nn.Dropout(dropout)
+        self.out = torch.nn.Linear(n_centers, 1)
 
-    @classmethod
-    def fit(cls, queries, gap):
-        x = cls._x(queries)
-        if x.std() == 0:            # every query the same length: intercept only
-            return cls(float(np.mean(gap)), 0.0)
-        b, a = np.polyfit(x, np.asarray(gap, dtype=np.float64), 1)
-        return cls(a, b)
-
-    def __call__(self, queries):
-        return self.a + self.b * self._x(queries)
-
-    def __repr__(self):
-        return f"gap ~ {self.a:+.4f} {self.b:+.4f}*log1p(words)"
+    def forward(self, x):
+        x = torch.nn.functional.normalize(x, dim=-1)
+        c = torch.nn.functional.normalize(self.centers, dim=-1)
+        d2 = (2.0 - 2.0 * (x @ c.t())).clamp_min(0.0)
+        phi = torch.exp(-self.log_gamma.exp() * d2)
+        # Shape (B, 1) like the MLP's last Linear, so the caller's squeeze
+        # works for either head.
+        return self.out(self.dropout(phi))
 
 
 class DistilBertGapRegressor(torch.nn.Module):
@@ -131,18 +142,29 @@ class DistilBertGapRegressor(torch.nn.Module):
     is what makes it directly interpretable as an expected gain and makes
     the decision threshold meaningful (0.0 is the theoretical optimum for an
     unbiased estimator).
+
+    :param head_kind: "mlp" (the default, one hidden ReLU layer) or "rbf"
+        (see RBFHead). Only the head changes -- encoder, pooling, losses and
+        schedules are identical -- so the comparison isolates its shape.
     """
 
-    def __init__(self, model_path=MODEL_PATH, hidden_dim=256, dropout=0.1):
+    def __init__(self, model_path=MODEL_PATH, hidden_dim=256, dropout=0.1,
+                 head_kind="mlp", n_centers=64):
         super().__init__()
+        if head_kind not in HEAD_KINDS:
+            raise ValueError(f"head_kind must be one of {HEAD_KINDS}, got {head_kind!r}")
         self.encoder = AutoModel.from_pretrained(model_path)
+        self.head_kind = head_kind
         dim = self.encoder.config.hidden_size
-        self.head = torch.nn.Sequential(
-            torch.nn.Linear(dim, hidden_dim),
-            torch.nn.ReLU(),
-            torch.nn.Dropout(dropout),
-            torch.nn.Linear(hidden_dim, 1),
-        )
+        if head_kind == "rbf":
+            self.head = RBFHead(dim, n_centers, dropout)
+        else:
+            self.head = torch.nn.Sequential(
+                torch.nn.Linear(dim, hidden_dim),
+                torch.nn.ReLU(),
+                torch.nn.Dropout(dropout),
+                torch.nn.Linear(hidden_dim, 1),
+            )
 
     def forward(self, input_ids, attention_mask):
         out = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
@@ -245,7 +267,7 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
           encoder_lr=2e-5, head_lr=1e-3, hidden_dim=256, dropout=0.1,
           max_length=32, eval_every=500, warmup_ratio=0.06, huber_delta=0.15,
           decision_threshold=0.0, trainable_layers=None, out_path=None,
-          seed=42, verbose=True, residualize_length=False):
+          seed=42, verbose=True, head_kind="mlp", n_centers=64):
     """
     Fits the regressor, saves a torch checkpoint, and writes the
     per-validation history next to it as <stem>_history.csv.
@@ -262,7 +284,8 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     tokenizer = AutoTokenizer.from_pretrained(model_path)
-    model = DistilBertGapRegressor(model_path, hidden_dim, dropout).to(device)
+    model = DistilBertGapRegressor(model_path, hidden_dim, dropout,
+                                   head_kind=head_kind, n_centers=n_centers).to(device)
     model.freeze_encoder_below(trainable_layers)
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"training {trainable / 1e6:.1f}M parameters on {device}")
@@ -272,22 +295,8 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     warn_if_filtered(gap_train, "training set")
     y_val = encode_labels(eval_df["label"]).to_numpy()
 
-    # With the prior on, the network is fitted to the residual and the
-    # prior is added back at every use. prior_val stays zero otherwise, so
-    # the whole of the code below is unchanged in the default case.
-    prior = LengthPrior.fit(train_df["query"], gap_train) if residualize_length else None
-    if prior is not None:
-        print(f"length prior fitted on train: {prior}")
-        target_train = gap_train - prior(train_df["query"])
-        prior_val = prior(eval_df["query"])
-        print(f"  residual target: sd {target_train.std():.4f} "
-              f"against {gap_train.std():.4f} of the raw gap")
-    else:
-        target_train = gap_train
-        prior_val = np.zeros(len(gap_val))
-
     collate = make_collate(tokenizer, max_length)
-    train_loader = DataLoader(GapDataset(train_df["query"], target_train),
+    train_loader = DataLoader(GapDataset(train_df["query"], gap_train),
                               batch_size=batch_size, shuffle=True,
                               collate_fn=collate, num_workers=4,
                               drop_last=len(train_df) > batch_size)
@@ -315,16 +324,9 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     history = []
 
     def validate():
-        # What the head emits is the residual when the prior is on, so the
-        # loss -- the quantity the checkpoint is selected by -- is measured
-        # against the residual target, while every routing statistic uses
-        # the reconstructed gap, which is what the router actually decides
-        # on. With no prior the two coincide and nothing changes.
-        resid = predict(model, val_loader, device)
-        pred_gap = resid + prior_val
+        pred_gap = predict(model, val_loader, device)
         val_loss = float(torch.nn.functional.huber_loss(
-            torch.from_numpy(resid),
-            torch.from_numpy((gap_val - prior_val).astype(np.float32)),
+            torch.from_numpy(pred_gap), torch.from_numpy(gap_val.astype(np.float32)),
             delta=huber_delta))
         mae = float(np.abs(pred_gap - gap_val).mean())
         rho = float(spearmanr(pred_gap, gap_val).statistic)
@@ -381,10 +383,7 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
                 "model_path": model_path, "hidden_dim": hidden_dim,
                 "dropout": dropout, "max_length": max_length,
                 "threshold": decision_threshold,
-                # None for a plain run; [a, b] when the head predicts the
-                # residual and the prior has to be added back at inference.
-                "length_prior": None if prior is None else [prior.a, prior.b]},
-               out_path)
+                "head_kind": head_kind, "n_centers": n_centers}, out_path)
     print(f"checkpoint saved to {out_path}")
 
     history_df = pd.DataFrame(history)
@@ -413,7 +412,6 @@ class GapRouter:
         self.classes_ = np.array([0, 1])
         self._model = None
         self._tokenizer = None
-        self._prior = None
         self.max_length = 32
 
     @property
@@ -423,16 +421,16 @@ class GapRouter:
     def _load(self):
         if self._model is None:
             ckpt = torch.load(self.checkpoint, map_location="cpu")
+            # .get() for the two head fields: checkpoints written before the
+            # rbf head existed are mlp ones and carry neither.
             self._model = DistilBertGapRegressor(ckpt["model_path"], ckpt["hidden_dim"],
-                                                 ckpt["dropout"])
+                                                 ckpt["dropout"],
+                                                 head_kind=ckpt.get("head_kind", "mlp"),
+                                                 n_centers=ckpt.get("n_centers", 64))
             self._model.load_state_dict(ckpt["state_dict"])
             self._model.to(self.device).eval()
             self._tokenizer = AutoTokenizer.from_pretrained(ckpt["model_path"])
             self.max_length = ckpt["max_length"]
-            # Absent in checkpoints written before --residualize-length
-            # existed, which is exactly the no-prior case.
-            lp = ckpt.get("length_prior")
-            self._prior = None if lp is None else LengthPrior(*lp)
             if self._threshold is None:
                 self._threshold = ckpt.get("threshold", 0.0)
         return self._model, self._tokenizer
@@ -445,11 +443,7 @@ class GapRouter:
     @torch.no_grad()
     def predict_gap(self, queries):
         """Predicted ndcg_bm25 - ndcg_semantic, in nDCG units. This is the
-        model's actual output; everything else here is derived from it.
-
-        When the checkpoint carries a length prior, the head emits only the
-        residual and the prior is added back here -- so callers always see
-        a full predicted gap and nothing downstream needs to know."""
+        model's actual output; everything else here is derived from it."""
         model, tokenizer = self._load()
         queries = [str(q) for q in queries]
         out = []
@@ -459,8 +453,7 @@ class GapRouter:
                             return_tensors="pt",
                             return_token_type_ids=False).to(self.device)
             out.append(model(**enc).float().cpu().numpy())
-        pred = np.concatenate(out)
-        return pred if self._prior is None else pred + self._prior(queries)
+        return np.concatenate(out)
 
     def predict(self, queries):
         return np.where(self.predict_gap(queries) > self.threshold, 0, 1)
@@ -519,13 +512,12 @@ def main():
                              "(default: the whole encoder; 0 freezes it entirely)")
     parser.add_argument("--max-train", type=int, default=None,
                         help="subsample the training set (smoke tests only)")
-    parser.add_argument("--residualize-length", action="store_true",
-                        help="fit gap ~ a + b*log1p(words) on train and train the "
-                             "network on the residual, adding the prior back at "
-                             "inference. Stops the head from spending its capacity "
-                             "re-deriving query length, which is what it does by "
-                             "default (its output correlates -0.51 with length "
-                             "against the -0.18 length itself earns)")
+    parser.add_argument("--head", default="mlp", choices=HEAD_KINDS,
+                        help="shape of the head on top of the pooled encoder "
+                             "output: 'mlp' splits the space with hyperplanes, "
+                             "'rbf' with localized units around learned prototypes")
+    parser.add_argument("--rbf-centers", type=int, default=64,
+                        help="number of radial units; ignored by --head mlp")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
@@ -544,7 +536,7 @@ def main():
           warmup_ratio=args.warmup_ratio, huber_delta=args.huber_delta,
           decision_threshold=args.decision_threshold,
           trainable_layers=args.trainable_layers, out_path=args.out,
-          seed=args.seed, residualize_length=args.residualize_length)
+          seed=args.seed, head_kind=args.head, n_centers=args.rbf_centers)
 
 
 if __name__ == "__main__":
