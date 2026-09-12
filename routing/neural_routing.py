@@ -208,8 +208,12 @@ def main():
     parser.add_argument("--select-on", default="loss", choices=SELECT_ON,
                         help="what early stopping keeps: 'loss' the lowest validation "
                              "loss, 'ndcg' the highest mean nDCG@10 of the router on "
-                             "--dev, averaged over the last few validations to damp a "
-                             "high-variance statistic (needs the ndcg columns)")
+                             "--dev (needs the ndcg columns), 'f1' the highest macro "
+                             "F1 -- which counts queries rather than weighting them by "
+                             "what the decision was worth, so it can prefer a router "
+                             "with a lower nDCG. Both maximised criteria are averaged "
+                             "over the last few validations to damp the maximum-over-"
+                             "the-run bias")
     parser.add_argument("--loss", default="bce", choices=LOSSES,
                         help="'bce' treats every query alike; 'weighted' weights "
                              "each one by |ndcg_bm25 - ndcg_semantic|, which is the "

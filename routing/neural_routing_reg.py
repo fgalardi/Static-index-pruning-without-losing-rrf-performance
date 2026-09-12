@@ -548,9 +548,12 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     # validations. The loss is an average over every dev query and so is
     # measured well; the nDCG depends only on the queries that cross the
     # threshold and is not, which is what the smoothing is for.
-    select_ndcg = select_on == "ndcg"
+    # "loss" is minimised, "ndcg" and "f1" are maximised and both take the
+    # maximum over every validation of the run, so both get the moving
+    # average. See SMOOTH_WINDOW in routing/heads.py.
+    select_key = select_on if select_on != "loss" else None
     best_score, best_state, step, best_step = -float("inf"), None, 0, None
-    ndcg_seen = []
+    seen = []
     out_path = Path(out_path or CHECKPOINTS_DIR / "router_gap_reg.pt")
     history = []
 
@@ -595,10 +598,12 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
                     print(f"  step {step:6d}  huber {val_loss:.4f}  MAE {mae:.4f}  "
                           f"rho {rho:+.3f}  routed {stats['routed']:>5}  "
                           f"P(bm25) {stats['precision_bm25']:.3f}  "
+                          f"f1 {stats['f1']:.3f}  "
                           f"ndcg {stats['ndcg']:.4f}  |  best {ndcg_best:.4f} "
                           f"@ t={t_best:+.3f}", flush=True)
-                ndcg_seen.append(stats["ndcg"])
-                score = (float(np.mean(ndcg_seen[-SMOOTH_WINDOW:])) if select_ndcg
+                if select_key is not None:
+                    seen.append(stats[select_key])
+                score = (float(np.mean(seen[-SMOOTH_WINDOW:])) if select_key
                          else -val_loss)
                 if score > best_score + 1e-5:
                     best_score, best_step = score, step
@@ -772,7 +777,11 @@ def main():
     parser.add_argument("--select-on", default="loss", choices=SELECT_ON,
                         help="which checkpoint to keep: 'loss' the lowest validation "
                              "Huber, 'ndcg' the highest mean nDCG@10 of the router on "
-                             "--dev, averaged over the last few validations")
+                             "--dev, 'f1' the highest macro F1 -- which counts queries "
+                             "instead of weighting them by what the decision was worth, "
+                             "so it can prefer a checkpoint with a lower nDCG. The two "
+                             "maximised criteria are averaged over the last few "
+                             "validations")
     parser.add_argument("--plot", default=None,
                         help="where to write the diagnostics figure (default: "
                              "artifacts/plots/<checkpoint name>.png)")

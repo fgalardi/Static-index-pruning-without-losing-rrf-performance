@@ -15,9 +15,10 @@ import numpy as np
 import torch
 
 # Selection criteria for the checkpoint kept by early stopping.
-SELECT_ON = ("loss", "ndcg")
+SELECT_ON = ("loss", "ndcg", "f1")
 
-# How many consecutive validations "ndcg" averages before comparing.
+# How many consecutive validations a MAXIMISED criterion ("ndcg", "f1")
+# averages before comparing.
 #
 # The router's nDCG on the validation split is the objective, but it is a
 # high-variance statistic: it depends only on the queries that cross the
@@ -33,7 +34,9 @@ SELECT_ON = ("loss", "ndcg")
 # survives, the noise divides by sqrt(3), and the inflation roughly halves.
 # It does not remove the bias -- only selecting on the loss does that, being
 # an average over every validation query, where the nDCG of a router that
-# diverts few queries rests on those few.
+# diverts few queries rests on those few. Macro F1 sits in between: it is an
+# average over every validation query like the loss, so it is far less noisy
+# than the nDCG, but it is still a maximum over the run and so still smoothed.
 SMOOTH_WINDOW = 3
 
 # Training objectives.
@@ -198,6 +201,39 @@ def plot_diagnostics(history, train, val, path, title=""):
     print(f"  diagnostics written to {path}", flush=True)
 
 
+def macro_f1(pred, y_true):
+    """
+    Unweighted mean of the per-class F1, computed from the counts.
+
+    Written out rather than imported from sklearn because this module is
+    imported by the evaluator just to unpickle a head, and it should stay
+    free of heavy imports. Matches f1_score(average="macro",
+    zero_division=0), including the convention that a class the model never
+    predicts and that never occurs scores 0 rather than raising.
+
+    Macro, not the binary default: f1_score's default reports the positive
+    class alone, which here is "semantic" -- the majority class. A router
+    that always answers semantic scores 0.733 on that and 0.367 on this one.
+    """
+    pred, y_true = np.asarray(pred), np.asarray(y_true)
+    scores = []
+    for c in (0, 1):
+        tp = int(((pred == c) & (y_true == c)).sum())
+        fp = int(((pred == c) & (y_true != c)).sum())
+        fn = int(((pred != c) & (y_true == c)).sum())
+        denom = 2 * tp + fp + fn
+        if denom == 0:
+            # The class occurs in neither the truth nor the predictions, so it
+            # is not a label of this problem and is left out of the average --
+            # which is what sklearn's macro does. Averaging it in as a zero
+            # would score a perfect single-class prediction 0.5. On a
+            # validation split of a few hundred routing queries both classes
+            # always occur, so this only guards the degenerate case.
+            continue
+        scores.append(2 * tp / denom)
+    return float(np.mean(scores)) if scores else 0.0
+
+
 def router_ndcg(pred, ndcg_bm25, ndcg_semantic):
     """
     The router's own mean nDCG@10: each query scores the nDCG@10 of the
@@ -234,6 +270,7 @@ def validation_metrics(pred, y_true, ndcg=None):
         "routed": n_routed,
         "precision_bm25": tp / n_routed if n_routed else float("nan"),
         "recall_bm25": tp / n_bm25 if n_bm25 else float("nan"),
+        "f1": macro_f1(pred, y_true),
         "ndcg": router_ndcg(pred, *ndcg) if ndcg is not None else float("nan"),
     }
 
@@ -362,12 +399,16 @@ class TorchMLPHead:
             if eval_ndcg is None:
                 eval_ndcg = ndcg_val
 
-        select_ndcg = self.select_on == "ndcg"
-        if select_ndcg and eval_ndcg is None:
+        # "loss" is minimised, the other two are maximised. Both maximised
+        # criteria take the maximum over every validation of the run, so both
+        # get the SMOOTH_WINDOW moving average; the loss does not, being
+        # already an average over every validation query.
+        select_key = self.select_on if self.select_on != "loss" else None
+        if select_key == "ndcg" and eval_ndcg is None:
             print("  select_on='ndcg' needs eval_ndcg; falling back to the loss",
                   flush=True)
-            select_ndcg = False
-        ndcg_seen = []          # for the moving average, see SMOOTH_WINDOW
+            select_key = None
+        seen = []               # for the moving average, see SMOOTH_WINDOW
 
         device = self.device
         Xt = torch.from_numpy(X_train).to(device)
@@ -429,7 +470,8 @@ class TorchMLPHead:
                 # with dropout active and while the weights are still moving.
                 train_loss = loss_fn(self.model_(Xt), yt, wt).item()
             stats = validation_metrics(pred, y_val, eval_ndcg)
-            ndcg_seen.append(stats["ndcg"])
+            if select_key is not None:
+                seen.append(stats[select_key])
             history["epoch"].append(epoch + 1)
             history["train_loss"].append(train_loss)
             history["val_loss"].append(val_loss)
@@ -440,13 +482,14 @@ class TorchMLPHead:
                       f"acc {stats['accuracy']:.3f}  routed {stats['routed']:>5}  "
                       f"P(bm25) {stats['precision_bm25']:.3f}  "
                       f"R(bm25) {stats['recall_bm25']:.3f}  "
+                      f"f1 {stats['f1']:.3f}  "
                       f"ndcg {stats['ndcg']:.4f}", flush=True)
 
             # The score is the mean of the last SMOOTH_WINDOW validations,
             # while the checkpoint kept is the model at the LAST of them.
             # Adjacent checkpoints differ little, which is the assumption the
             # smoothing rests on in the first place.
-            score = (float(np.mean(ndcg_seen[-SMOOTH_WINDOW:])) if select_ndcg
+            score = (float(np.mean(seen[-SMOOTH_WINDOW:])) if select_key
                      else -val_loss)
             if score > best_score + 1e-4:
                 best_score, bad_epochs = score, 0

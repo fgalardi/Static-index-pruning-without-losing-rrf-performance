@@ -36,7 +36,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from routing.heads import SMOOTH_WINDOW
+from routing.heads import SELECT_ON, SMOOTH_WINDOW
 
 GRID = {
     "batch_size": [8, 16, 32],
@@ -53,10 +53,12 @@ def selected_row(history, select_on):
     the checkpoint that was actually saved.
     """
     h = pd.read_csv(history)
-    if select_on == "ndcg":
-        smoothed = h.ndcg.rolling(SMOOTH_WINDOW, min_periods=1).mean()
-        return h.loc[smoothed.idxmax()]
-    return h.loc[h.val_huber.idxmin()]
+    if select_on == "loss":
+        return h.loc[h.val_huber.idxmin()]
+    # Both maximised criteria are smoothed exactly as the training script
+    # smooths them, so the row reported here is the checkpoint it kept.
+    smoothed = h[select_on].rolling(SMOOTH_WINDOW, min_periods=1).mean()
+    return h.loc[smoothed.idxmax()]
 
 
 def eval_every_for(cfg, args):
@@ -119,7 +121,7 @@ def run_one(cfg, seed, args):
     return {**cfg, "seed": seed, "step": int(row.step), "ndcg": float(row.ndcg),
             "best_ndcg": float(row.best_ndcg), "spearman": float(row.spearman),
             "routed": int(row.routed), "precision_bm25": float(row.precision_bm25),
-            "val_huber": float(row.val_huber)}
+            "f1": float(row.f1), "val_huber": float(row.val_huber)}
 
 
 def main():
@@ -128,7 +130,7 @@ def main():
     parser.add_argument("--train", default="./labeled_queries.parquet")
     parser.add_argument("--dev", default="./labeled_queries_dev.parquet")
     parser.add_argument("--seeds", type=int, nargs="+", default=[1, 2])
-    parser.add_argument("--select-on", default="ndcg", choices=("loss", "ndcg"))
+    parser.add_argument("--select-on", default="ndcg", choices=SELECT_ON)
     parser.add_argument("--trainable-layers", type=int, default=2)
     # Passed through to every run rather than added as a grid dimension: the
     # two variants are different models, and mixing them into one
@@ -195,6 +197,7 @@ def main():
     per_cfg = (df.groupby(keys)
                  .agg(ndcg_mean=("ndcg", "mean"), ndcg_sd=("ndcg", "std"),
                       spearman_mean=("spearman", "mean"),
+                      f1_mean=("f1", "mean"),
                       routed_mean=("routed", "mean"), n=("ndcg", "size"))
                  .reset_index().sort_values("ndcg_mean", ascending=False))
 
