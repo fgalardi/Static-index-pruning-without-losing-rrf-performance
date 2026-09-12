@@ -199,34 +199,55 @@ def main():
     df.to_csv(args.out, index=False)
 
     keys = list(GRID)
+    # There are TWO nested selections and --select-on drives BOTH: which
+    # checkpoint a run keeps (done by the training script, recomputed in
+    # selected_row) and which configuration comes out on top here. Ranking
+    # the configurations by nDCG while the checkpoints were kept on F1 would
+    # mix the two criteria, and an arm meant to show what optimising F1 costs
+    # would be partly rescued by an nDCG-based ranking. Both metrics are
+    # always reported, so the comparison across arms stays readable.
+    rank_on = "val_huber" if args.select_on == "loss" else args.select_on
     # Averaged over seeds BEFORE anything is compared: otherwise the best
     # configuration is partly just the one with the luckiest seed.
     per_cfg = (df.groupby(keys)
                  .agg(ndcg_mean=("ndcg", "mean"), ndcg_sd=("ndcg", "std"),
+                      f1_mean=("f1", "mean"), f1_sd=("f1", "std"),
+                      huber_mean=("val_huber", "mean"),
                       spearman_mean=("spearman", "mean"),
-                      f1_mean=("f1", "mean"),
                       routed_mean=("routed", "mean"), n=("ndcg", "size"))
-                 .reset_index().sort_values("ndcg_mean", ascending=False))
+                 .reset_index())
+    rank_col = {"val_huber": "huber_mean"}.get(rank_on, f"{rank_on}_mean")
+    per_cfg = per_cfg.sort_values(rank_col, ascending=(rank_on == "val_huber"))
 
     # encoder_lr printed in scientific notation: at four decimals 1e-5 and
     # 2e-5 both render as 0.0000 and the rows look duplicated.
     show = per_cfg.copy()
     show["encoder_lr"] = show["encoder_lr"].map(lambda v: f"{v:.0e}")
     print("\n" + "=" * 78)
-    print(f"PER CONFIGURATION (mean over {len(args.seeds)} seeds), best first")
+    print(f"PER CONFIGURATION (mean over {len(args.seeds)} seeds), "
+          f"best first by {rank_col}")
     print("=" * 78)
     print(show.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
 
     print("\n" + "=" * 78)
     print("DISTRIBUTION -- this is the result, not the top row")
     print("=" * 78)
+    print(f"  configurazioni        {len(per_cfg)}")
+    print(f"  criterio di selezione {args.select_on}  (checkpoint e classifica)")
+    # The selection metric first -- it is the one the arm optimised -- and the
+    # nDCG next to it whatever the criterion, since that is the metric of
+    # record and the only one comparable across arms.
+    for label, col, raw in (("selezione", rank_col, rank_on),
+                            ("nDCG@10  ", "ndcg_mean", "ndcg")):
+        if col == "ndcg_mean" and rank_col == "ndcg_mean" and label == "nDCG@10  ":
+            continue
+        v = per_cfg[col]
+        within = df.groupby(keys)[raw].std().mean()
+        name = f"{label} ({raw})" if label == "selezione" else label
+        print(f"  {name:<22s} da {v.min():.4f} a {v.max():.4f}   "
+              f"media {v.mean():.4f}   sd fra config {v.std():.4f}   "
+              f"sd fra semi {within:.4f}")
     spread_cfg = per_cfg.ndcg_mean
-    within = df.groupby(keys).ndcg.std().mean()
-    print(f"  configurations      {len(per_cfg)}")
-    print(f"  nDCG@10 su dev      da {spread_cfg.min():.4f} a {spread_cfg.max():.4f}"
-          f"   media {spread_cfg.mean():.4f}   sd {spread_cfg.std():.4f}")
-    print(f"  sd fra configurazioni {spread_cfg.std():.4f}")
-    print(f"  sd fra semi, media    {within:.4f}")
 
     # Without the always-semantic baseline the numbers above are not a
     # result: a router's nDCG only means something next to what not routing
