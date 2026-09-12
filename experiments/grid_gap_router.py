@@ -89,6 +89,7 @@ def run_one(cfg, seed, args):
     """One training run. Returns its selected-validation row, or None if the
     run failed -- one broken configuration should not lose the others."""
     tag = (f"b{cfg['batch_size']}_lr{cfg['encoder_lr']:g}_e{cfg['epochs']}_s{seed}"
+           + (f"_{args.select_on}" if args.select_on != "ndcg" else "")
            + ("_reinit" if args.reinit_top_layers else ""))
     out = SCRATCH / f"{tag}.pt"
     cmd = [sys.executable, "-m", "routing.neural_routing_reg",
@@ -160,7 +161,13 @@ def main():
                         help="let each run print to the terminal")
     args = parser.parse_args()
     if args.out is None:
+        # The selection criterion and the re-init flag are part of the name:
+        # without them a grid run on --select-on f1 would silently overwrite
+        # the nDCG-selected one, and the two are not comparable rows of the
+        # same table. "ndcg" adds no suffix so the file already on disk keeps
+        # its name.
         args.out = ("./results/grid_gap_router"
+                    + (f"_{args.select_on}" if args.select_on != "ndcg" else "")
                     + ("_reinit" if args.reinit_top_layers else "") + ".csv")
 
     args.n_train = len(pd.read_parquet(args.train))
