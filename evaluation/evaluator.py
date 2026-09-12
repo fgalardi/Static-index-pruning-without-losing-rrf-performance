@@ -514,14 +514,32 @@ def main():
         # operating point, and unlike argmax it is not implicit.
         print(f"gap_router decision threshold: {gaprouter.threshold:+.4f}\n")
 
+    # The joblib-backed routers get the same up-front existence check as the
+    # torch ones. Without it a missing artifact does NOT remove the system:
+    # the runs are saved with save_mode="reuse", so a run file left by an
+    # earlier evaluation is replayed and the system appears in the table with
+    # the numbers of a model that is no longer on disk. That is worse than a
+    # crash, because it looks like a result.
+    neuralrouter = NeuralRouter(encoder=args.neural_encoder, head=args.neural_head,
+                                head_params={"loss": args.neural_loss})
+    if not Path(neuralrouter.model_dir).exists():
+        print(f"skipping neural_router: no artifact at {neuralrouter.model_dir}\n")
+        systems.remove("neural_router")
+        routers.remove("neural")
+
+    featurerouter = FeatureRouter(args.feature_model)
+    if not Path(featurerouter.model_path).exists():
+        print(f"skipping feature_router: no artifact at {featurerouter.model_path}\n")
+        systems.remove("feature_router")
+        routers.remove("feature")
+
     ev = evaluator(
         # head_params only steers which artifact file is loaded here; nothing
         # is trained in the evaluator.
-        neuralrouter=NeuralRouter(encoder=args.neural_encoder, head=args.neural_head,
-                                  head_params={"loss": args.neural_loss}),
+        neuralrouter=neuralrouter,
         finetunedrouter=finetunedrouter,
         gaprouter=gaprouter,
-        featurerouter=FeatureRouter(args.feature_model),
+        featurerouter=featurerouter,
         promptrouter=PromptBasedRouter(model_path=args.prompt_model,
                                        tensor_parallel_size=args.prompt_tp))
 
@@ -584,11 +602,11 @@ def main():
                 # running that system over the same queries, so a router's
                 # nDCG stands on its own and the delta is only a comparison
                 # between two measured values.
-                print(f"  {'system':<20}{'nDCG@10':>10}{'vs best':>10}{'of headroom':>14}")
+                print(f"  {'system':<20}{metric:>14}{'vs best':>10}{'of headroom':>14}")
                 for s in systems:
                     if s == "oracle":
                         continue
-                    print(f"  {s:<20}{m[s]:>10.4f}{m[s] - best_single:>+10.4f}"
+                    print(f"  {s:<20}{m[s]:>14.4f}{m[s] - best_single:>+10.4f}"
                           f"{(m[s] - best_single) / headroom:>13.1%}")
 
     # ---- 4. routing accuracy and latency ------------------------------
