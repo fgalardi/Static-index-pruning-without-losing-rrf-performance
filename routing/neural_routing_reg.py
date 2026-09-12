@@ -198,15 +198,48 @@ class DistilBertGapRegressor(torch.nn.Module):
         for p in self.encoder.parameters():
             p.requires_grad = False
         if n_trainable_layers > 0:
-            for block in self.encoder.transformer.layer[-n_trainable_layers:]:
+            blocks = list(self.encoder.transformer.layer[-n_trainable_layers:])
+            for block in blocks:
                 for p in block.parameters():
                     p.requires_grad = True
-                if reinit:
-                    # _init_weights is the model's own scheme (normal(0,
-                    # initializer_range) for Linear/Embedding, ones/zeros for
-                    # LayerNorm), so the re-initialised blocks match how they
-                    # were first created rather than a torch default.
-                    block.apply(self.encoder._init_weights)
+            if reinit:
+                self._reinit_blocks(blocks)
+
+    @staticmethod
+    def _reinit_one(module, std):
+        """
+        The model's own initialisation scheme, written out explicitly:
+        normal(0, initializer_range) for Linear weights with zero bias, and
+        ones/zeros for LayerNorm.
+
+        Spelled out rather than delegated to the encoder's _init_weights,
+        which silently did nothing on this version of transformers -- and a
+        no-op here is invisible: the run trains normally, reports normal
+        numbers, and looks like a control that it is not. Two identical
+        hyper-parameter grids were produced that way before this was caught.
+        """
+        if isinstance(module, torch.nn.Linear):
+            module.weight.data.normal_(mean=0.0, std=std)
+            if module.bias is not None:
+                module.bias.data.zero_()
+        elif isinstance(module, torch.nn.LayerNorm):
+            module.weight.data.fill_(1.0)
+            module.bias.data.zero_()
+
+    def _reinit_blocks(self, blocks):
+        std = getattr(self.encoder.config, "initializer_range", 0.02)
+        # Snapshot one real weight so the change can be asserted: silence is
+        # the failure mode that matters here.
+        probe = next(m for m in blocks[0].modules()
+                     if isinstance(m, torch.nn.Linear)).weight
+        before = probe.detach().clone()
+        for block in blocks:
+            block.apply(lambda m: self._reinit_one(m, std))
+        if torch.allclose(before, probe.detach()):
+            raise RuntimeError(
+                "re-initialisation left the weights unchanged -- refusing to "
+                "run, because the result would look like a control but be a "
+                "duplicate of the pretrained run")
 
 
 class GapDataset(Dataset):
