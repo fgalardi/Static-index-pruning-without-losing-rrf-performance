@@ -73,15 +73,22 @@ class NeuralRouter:
         self.head_kind = head
         self.batch_size = batch_size
         self.head_params = head_params or {}
-        # One artifact per (encoder, head, loss) so the variants don't
-        # overwrite each other. The default loss adds no suffix, so the
-        # artifacts trained before --loss existed keep their names.
-        loss_tag = self.head_params.get("loss", "bce")
-        suffix = "" if loss_tag == "bce" else f"_{loss_tag}"
-        self.model_dir = str(model_dir
-                             or HEADS_DIR / f"routing_head_{encoder}_{head}{suffix}.joblib")
+        # One artifact per (encoder, head, loss, select_on) so the variants
+        # don't overwrite each other. The defaults add no suffix, so artifacts
+        # trained before those flags existed keep their names -- and a head
+        # selected on F1 can no longer silently replace one selected on the
+        # loss, which is the same collision the grid's CSV names had.
+        self.model_dir = str(model_dir or HEADS_DIR /
+                             f"routing_head_{encoder}_{head}{self.variant_suffix()}.joblib")
         self._embedder = None
         self.head = None
+
+    def variant_suffix(self):
+        """The part of the artifact name that distinguishes trained variants."""
+        loss_tag = self.head_params.get("loss", "bce")
+        select_tag = self.head_params.get("select_on", "loss")
+        return (("" if loss_tag == "bce" else f"_{loss_tag}")
+                + ("" if select_tag == "loss" else f"_{select_tag}"))
 
     @property
     def embedder(self):
@@ -250,18 +257,18 @@ def main():
         parser.error("--loss only applies to --head mlp; the linear probe is "
                      "fitted by scikit-learn and has no weighting hook here")
 
-    suffix = "" if args.loss == "bce" else f"_{args.loss}"
-    plot_path = None if args.no_plot else (
-        args.plot
-        or str(PLOTS_DIR / f"routing_head_{args.encoder}_{args.head}{suffix}.png"))
-
     head_params = dict(epochs=args.epochs, batch_size=args.head_batch_size, lr=args.lr,
                        hidden_dim=args.hidden_dim, dropout=args.dropout,
                        patience=args.patience, val_fraction=args.val_fraction,
-                       select_on=args.select_on, plot_path=plot_path,
-                       loss=args.loss)
+                       select_on=args.select_on, loss=args.loss)
     router = NeuralRouter(encoder=args.encoder, head=args.head,
                           head_params=head_params if args.head == "mlp" else None)
+    # Same suffix as the artifact, so the figure and the model that produced
+    # it always travel together.
+    plot_path = None if args.no_plot else (
+        args.plot or str(PLOTS_DIR / f"routing_head_{args.encoder}_{args.head}"
+                                     f"{router.variant_suffix()}.png"))
+    router.head_params["plot_path"] = plot_path
     # Encoding is the only real cost, and the cache key depends on the
     # encoder alone: embeddings don't change when the head does, so trying
     # both heads re-encodes nothing.

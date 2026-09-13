@@ -9,7 +9,7 @@ import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from routing.feature_router import MODEL_TYPES, FeatureRouter
-from routing.heads import LOSSES
+from routing.heads import LOSSES, SELECT_ON
 from routing.neural_routing import EMBEDDERS, HEADS, NeuralRouter
 from routing.neural_routing_full import FineTunedRouter
 from routing.neural_routing_reg import GapRouter
@@ -460,6 +460,11 @@ def main():
     # is keyed by the combination.
     parser.add_argument("--neural-encoder", default="minilm", choices=list(EMBEDDERS))
     parser.add_argument("--neural-head", default="logreg", choices=HEADS)
+    parser.add_argument("--neural-select-on", default="loss", choices=SELECT_ON,
+                        help="which trained variant of the mlp head to load: the "
+                             "artifact name carries the selection criterion too, so "
+                             "a head kept on macro F1 and one kept on the loss are "
+                             "two different files")
     parser.add_argument("--neural-loss", default="bce", choices=LOSSES,
                         help="which trained variant of the mlp head to load: the "
                              "artifact name carries the loss, so 'weighted' and "
@@ -521,7 +526,8 @@ def main():
     # the numbers of a model that is no longer on disk. That is worse than a
     # crash, because it looks like a result.
     neuralrouter = NeuralRouter(encoder=args.neural_encoder, head=args.neural_head,
-                                head_params={"loss": args.neural_loss})
+                                head_params={"loss": args.neural_loss,
+                                             "select_on": args.neural_select_on})
     if not Path(neuralrouter.model_dir).exists():
         print(f"skipping neural_router: no artifact at {neuralrouter.model_dir}\n")
         systems.remove("neural_router")
