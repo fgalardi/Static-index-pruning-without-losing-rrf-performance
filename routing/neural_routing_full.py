@@ -48,7 +48,7 @@ from routing.heads import SELECT_ON, SMOOTH_WINDOW, validation_metrics
 # this file's dependencies already pull in, and the dependency is one-way --
 # neural_routing does not know this module exists.
 from routing.neural_routing import (DEFAULT_THRESHOLD, THRESHOLD_CRITERIA,
-                                    tune_threshold_f1)
+                                    THRESHOLD_SCORERS, tune_threshold)
 
 MODEL_PATH = "./distilbert-router-base"
 CHECKPOINTS_DIR = Path("./artifacts/finetuned")
@@ -215,7 +215,10 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
         every validation query.
     :param threshold_criterion: "f1" replaces the 0.5 of argmax with the
         threshold on P(semantic) that maximises macro F1 on eval_df,
-        measured on the RESTORED checkpoint; "none" keeps 0.5. The chosen
+        "accuracy" with the one that maximises the fraction of correct
+        decisions, both measured on the RESTORED checkpoint; "none" keeps
+        0.5. Accuracy on classes at roughly 58/42 rewards answering with
+        the majority, so expect it to divert fewer queries. The chosen
         value is written into the checkpoint, so FineTunedRouter reloads
         the decision rule along with the weights.
 
@@ -369,14 +372,22 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     # After the restore, never before: the threshold belongs to the weights
     # that get saved, and the last-step model is not the one being kept.
     threshold = DEFAULT_THRESHOLD
-    if threshold_criterion == "f1":
+    if threshold_criterion != "none":
         p_dev, y_dev_ordered = dev_probabilities(model, val_loader, device)
-        threshold, tuned, base = tune_threshold_f1(p_dev, y_dev_ordered)
-        n_bm25 = int((p_dev < threshold).sum())
-        print(f"threshold tuned on {len(y_dev_ordered)} dev queries: "
+        threshold, tuned, base = tune_threshold(p_dev, y_dev_ordered,
+                                                threshold_criterion)
+        pred_dev = (p_dev >= threshold).astype(int)
+        n_bm25 = int((pred_dev == 0).sum())
+        print(f"threshold tuned on {len(y_dev_ordered)} dev queries "
+              f"({threshold_criterion}): "
               f"{DEFAULT_THRESHOLD:.2f} -> {threshold:.4f}   "
-              f"macro F1 {base:.4f} -> {tuned:.4f}   "
+              f"{threshold_criterion} {base:.4f} -> {tuned:.4f}   "
               f"({n_bm25}/{len(y_dev_ordered)} dev queries sent to bm25)", flush=True)
+        # The other criterion at the same point, so the cost of the one that
+        # was optimised is visible rather than inferred.
+        other = "accuracy" if threshold_criterion == "f1" else "f1"
+        print(f"  at that threshold: {other} "
+              f"{THRESHOLD_SCORERS[other](pred_dev, y_dev_ordered):.4f}", flush=True)
         if n_bm25 in (0, len(y_dev_ordered)):
             print("  WARNING: the tuned threshold is degenerate -- every dev query "
                   "goes to one system, so the router is not routing. Read this as "
@@ -521,18 +532,22 @@ def main():
     parser.add_argument("--select-on", default="loss", choices=SELECT_ON,
                         help="which checkpoint to keep: 'loss' the lowest validation "
                              "cross-entropy, 'ndcg' the highest mean nDCG@10 of the "
-                             "router on --dev, 'f1' the highest macro F1. The two "
+                             "router on --dev, 'f1' the highest macro F1, 'accuracy' "
+                             "the highest fraction of correct decisions -- which on "
+                             "classes at 58/42 rewards answering with the majority, "
+                             "so read it against 'f1' rather than instead of it. The "
                              "maximised criteria are averaged over the last few "
                              "validations")
     parser.add_argument("--tune-threshold", default="none", choices=THRESHOLD_CRITERIA,
-                        help="'f1' picks the decision threshold on P(semantic) that "
-                             "maximises macro F1 on --dev, instead of the 0.5 that "
-                             "argmax implies; 'none' keeps 0.5. Measured on the "
-                             "restored checkpoint and stored inside it, so the "
-                             "evaluator picks it up with no flag of its own. Pairs "
-                             "best with --no-class-weight: the balanced weights move "
-                             "the operating point too, and by distorting the "
-                             "posterior the threshold search assumes")
+                        help="how the decision threshold on P(semantic) is chosen on "
+                             "--dev, instead of the 0.5 that argmax implies: 'f1' "
+                             "maximises macro F1, 'accuracy' the fraction of correct "
+                             "decisions, 'none' keeps 0.5. Measured on the restored "
+                             "checkpoint and stored inside it, so the evaluator picks "
+                             "it up with no flag of its own. Pairs best with "
+                             "--no-class-weight: the balanced weights move the "
+                             "operating point too, and by distorting the posterior "
+                             "the threshold search assumes")
     parser.add_argument("--seed", type=int, default=42,
                         help="fine-tuning on small sets is seed-sensitive; report "
                              "several seeds rather than one")

@@ -14,11 +14,19 @@ from pathlib import Path
 import numpy as np
 import torch
 
-# Selection criteria for the checkpoint kept by early stopping.
-SELECT_ON = ("loss", "ndcg", "f1")
+# Selection criteria for the checkpoint kept by early stopping. Every one of
+# them but "loss" is a key of the validation_metrics dict below, which is how
+# the routers read it without knowing the criterion.
+#
+# "accuracy" is the plain fraction of correct decisions, and it is the weakest
+# of the four on this data: with the classes at roughly 58/42 it scores 0.58
+# for answering "semantic" every time, which is exactly the collapse the
+# routers already tend towards. It is here to be reported against macro F1,
+# not because it is a better target.
+SELECT_ON = ("loss", "ndcg", "f1", "accuracy")
 
-# How many consecutive validations a MAXIMISED criterion ("ndcg", "f1")
-# averages before comparing.
+# How many consecutive validations a MAXIMISED criterion ("ndcg", "f1",
+# "accuracy") averages before comparing.
 #
 # The router's nDCG on the validation split is the objective, but it is a
 # high-variance statistic: it depends only on the queries that cross the
