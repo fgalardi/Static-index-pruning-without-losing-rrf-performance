@@ -22,6 +22,8 @@ Usage:
     python -m routing.neural_routing_full --dev ./data/dev_labeled.parquet
     python -m routing.neural_routing_full --dev ... --trainable-layers 3
     python -m routing.neural_routing_full --dev ... --max-train 3000 --epochs 15
+    python -m routing.neural_routing_full --dev ... --select-on f1 \
+        --tune-threshold f1 --no-class-weight
 """
 import argparse
 import os
@@ -40,6 +42,13 @@ from data.feature_groups import ID2LABEL, encode_labels
 # Same nDCG / precision / recall summary the frozen router prints, so the
 # two routers are read off the same scale.
 from routing.heads import SELECT_ON, SMOOTH_WINDOW, validation_metrics
+# The threshold search is shared with the frozen router rather than copied:
+# both are the same plug-in rule on the same quantity, P(semantic), and two
+# copies would drift. Importing neural_routing costs nothing beyond modules
+# this file's dependencies already pull in, and the dependency is one-way --
+# neural_routing does not know this module exists.
+from routing.neural_routing import (DEFAULT_THRESHOLD, THRESHOLD_CRITERIA,
+                                    tune_threshold_f1)
 
 MODEL_PATH = "./distilbert-router-base"
 CHECKPOINTS_DIR = Path("./artifacts/finetuned")
@@ -155,11 +164,36 @@ def evaluate(model, loader, loss_fn, device, eval_ndcg=None):
     return total_loss / max(n, 1), validation_metrics(preds, y_true, eval_ndcg)
 
 
+@torch.no_grad()
+def dev_probabilities(model, loader, device):
+    """
+    P(semantic) per query and the true labels, in the loader's order.
+
+    evaluate() throws the probabilities away -- it argmaxes to predictions
+    on the spot -- and the threshold search needs the continuous scores, so
+    this is a second pass rather than a change to that function. It runs
+    once per training run, on the dev set, against the restored checkpoint.
+
+    The order matters and is safe: val_loader is built with shuffle=False,
+    so the scores line up with y_val row by row.
+    """
+    model.eval()
+    probs, y_true = [], []
+    for batch in loader:
+        labels = batch.pop("labels")
+        batch = {k: v.to(device) for k, v in batch.items()}
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
+            logits = model(**batch)
+        probs.append(torch.softmax(logits.float(), dim=1)[:, 1].cpu().numpy())
+        y_true.append(labels.numpy())
+    return np.concatenate(probs), np.concatenate(y_true)
+
+
 def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
           encoder_lr=2e-5, head_lr=1e-3, hidden_dim=256, dropout=0.1,
           max_length=32, eval_every=500, warmup_ratio=0.06,
           class_weight=True, trainable_layers=None, out_path=None, seed=42,
-          select_on="loss",
+          select_on="loss", threshold_criterion="none",
           verbose=True):
     """
     Fits the whole network, saves a torch checkpoint, and writes the
@@ -179,6 +213,22 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
         maximum over many evaluations of a noisy statistic mostly picks the
         lucky one; the loss needs no such damping, being an average over
         every validation query.
+    :param threshold_criterion: "f1" replaces the 0.5 of argmax with the
+        threshold on P(semantic) that maximises macro F1 on eval_df,
+        measured on the RESTORED checkpoint; "none" keeps 0.5. The chosen
+        value is written into the checkpoint, so FineTunedRouter reloads
+        the decision rule along with the weights.
+
+        Note how this interacts with class_weight. Balanced weights already
+        move the operating point towards the minority class, and they do it
+        by distorting the posterior: the network estimates P(semantic | q)
+        under the REWEIGHTED prior, not the true one. So 0.5 was never the
+        natural cut here to begin with -- which makes tuning more useful in
+        this file than in the frozen one, and at the same time weakens the
+        consistency argument behind it, since the plug-in rule assumes a
+        calibrated posterior. Running --no-class-weight together with
+        --tune-threshold f1 is the cleaner pairing: one mechanism moving
+        the operating point, chosen on data, instead of two.
 
     There is no early stopping: the run always completes `epochs` epochs.
     The validations decide which state is kept, never when to stop, so the
@@ -316,10 +366,34 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     else:
         model.load_state_dict(best_state)
 
+    # After the restore, never before: the threshold belongs to the weights
+    # that get saved, and the last-step model is not the one being kept.
+    threshold = DEFAULT_THRESHOLD
+    if threshold_criterion == "f1":
+        p_dev, y_dev_ordered = dev_probabilities(model, val_loader, device)
+        threshold, tuned, base = tune_threshold_f1(p_dev, y_dev_ordered)
+        n_bm25 = int((p_dev < threshold).sum())
+        print(f"threshold tuned on {len(y_dev_ordered)} dev queries: "
+              f"{DEFAULT_THRESHOLD:.2f} -> {threshold:.4f}   "
+              f"macro F1 {base:.4f} -> {tuned:.4f}   "
+              f"({n_bm25}/{len(y_dev_ordered)} dev queries sent to bm25)", flush=True)
+        if n_bm25 in (0, len(y_dev_ordered)):
+            print("  WARNING: the tuned threshold is degenerate -- every dev query "
+                  "goes to one system, so the router is not routing. Read this as "
+                  "a result about the model, not as an operating point to report",
+                  flush=True)
+        # Chosen on the same split the checkpoint was selected on, so this
+        # is optimistic by exactly as much as any other dev figure here.
+        print("  (dev figures -- the threshold is a fitted parameter, so read "
+              "it on test)", flush=True)
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    # "threshold" is read back with .get, so checkpoints written before this
+    # existed still load and keep the 0.5 they were evaluated at.
     torch.save({"state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
                 "model_path": model_path, "hidden_dim": hidden_dim,
-                "dropout": dropout, "max_length": max_length}, out_path)
+                "dropout": dropout, "max_length": max_length,
+                "threshold": float(threshold)}, out_path)
     print(f"checkpoint saved to {out_path}")
 
     # with_name rather than with_suffix: the checkpoint stem may itself
@@ -352,6 +426,10 @@ class FineTunedRouter:
         self._model = None
         self._tokenizer = None
         self.max_length = 32
+        # Overwritten by _load() with whatever the checkpoint carries; the
+        # default is what argmax did, so a checkpoint trained without
+        # --tune-threshold behaves exactly as it did before.
+        self.threshold = DEFAULT_THRESHOLD
 
     @property
     def device(self):
@@ -366,6 +444,7 @@ class FineTunedRouter:
             self._model.to(self.device).eval()
             self._tokenizer = AutoTokenizer.from_pretrained(ckpt["model_path"])
             self.max_length = ckpt["max_length"]
+            self.threshold = float(ckpt.get("threshold", DEFAULT_THRESHOLD))
         return self._model, self._tokenizer
 
     @torch.no_grad()
@@ -384,7 +463,20 @@ class FineTunedRouter:
         return np.vstack(out)
 
     def predict(self, queries):
-        return self.classes_[self.predict_proba(queries).argmax(axis=1)]
+        """
+        The router's actual decisions, 0 = bm25 and 1 = semantic.
+
+        Thresholded rather than argmaxed. At threshold 0.5 the two agree on
+        every input except an exact 0.50/0.50 tie, which argmax resolves to
+        bm25 and ">=" to semantic; that needs bitwise-equal logits, so it is
+        a convention worth stating rather than a difference worth seeing.
+
+        predict_proba() runs first and loads the checkpoint, which is what
+        puts the tuned value in self.threshold -- so the read below is never
+        against the default by accident.
+        """
+        p = self.predict_proba(queries)[:, 1]
+        return self.classes_[(p >= self.threshold).astype(int)]
 
     def route_batch(self, queries):
         return [ID2LABEL[int(p)] for p in self.predict(queries)]
@@ -432,6 +524,15 @@ def main():
                              "router on --dev, 'f1' the highest macro F1. The two "
                              "maximised criteria are averaged over the last few "
                              "validations")
+    parser.add_argument("--tune-threshold", default="none", choices=THRESHOLD_CRITERIA,
+                        help="'f1' picks the decision threshold on P(semantic) that "
+                             "maximises macro F1 on --dev, instead of the 0.5 that "
+                             "argmax implies; 'none' keeps 0.5. Measured on the "
+                             "restored checkpoint and stored inside it, so the "
+                             "evaluator picks it up with no flag of its own. Pairs "
+                             "best with --no-class-weight: the balanced weights move "
+                             "the operating point too, and by distorting the "
+                             "posterior the threshold search assumes")
     parser.add_argument("--seed", type=int, default=42,
                         help="fine-tuning on small sets is seed-sensitive; report "
                              "several seeds rather than one")
@@ -452,7 +553,7 @@ def main():
           eval_every=args.eval_every, warmup_ratio=args.warmup_ratio,
           class_weight=not args.no_class_weight,
           trainable_layers=args.trainable_layers, out_path=args.out,
-          select_on=args.select_on,
+          select_on=args.select_on, threshold_criterion=args.tune_threshold,
           seed=args.seed)
 
 

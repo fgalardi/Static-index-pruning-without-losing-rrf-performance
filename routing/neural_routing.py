@@ -47,11 +47,18 @@ PLOTS_DIR = Path("./artifacts/plots")
 # How the decision threshold on P(semantic) is chosen once the head is
 # trained. "none" keeps 0.5, which is what argmax over the two softmax
 # outputs does and what every run before this flag existed did. "f1" picks
-# the threshold that maximises macro F1 on --dev; "f1-bm25" the one that
-# maximises the F1 of the bm25 class alone -- geometrically, the point of
-# the bm25 precision-recall curve that touches the highest F1 iso-contour,
-# which is the curve heads.plot_diagnostics already draws.
-THRESHOLD_CRITERIA = ("none", "f1", "f1-bm25")
+# the threshold that maximises macro F1 on --dev.
+#
+# A criterion maximising the F1 of the bm25 class alone -- the point of the
+# bm25 precision-recall curve touching the highest F1 iso-contour -- was
+# tried and removed. It ignores the semantic class, so the degenerate
+# all-bm25 policy scores 2*prev/(1 + prev) on it, about 0.59 at a bm25
+# prevalence of 0.42, which a head with an AUC near 0.55 does not reliably
+# beat: on a pure-noise predictor the search sent 495 dev queries out of
+# 500 to bm25, raising F1(bm25) from 0.49 to 0.61 while macro F1 collapsed
+# to 0.32. Optimising a criterion the thesis does not report, and that
+# rewards not routing, is not an operating point worth having.
+THRESHOLD_CRITERIA = ("none", "f1")
 
 # The threshold of plain argmax, and the fallback whenever tuning is off or
 # impossible.
@@ -67,44 +74,9 @@ DEFAULT_THRESHOLD = 0.5
 THRESHOLD_ATTR = "decision_threshold_"
 
 
-def f1_bm25(pred, y_true):
+def tune_threshold_f1(p_semantic, y_true):
     """
-    F1 of the bm25 class alone, i.e. binary F1 with class 0 as positive.
-
-    This is the quantity the bm25 precision-recall curve is drawn in: a
-    threshold rule is one point (recall, precision) on that curve, and its
-    F1 is the harmonic mean of the two coordinates. Maximising it therefore
-    means picking the point of the curve that reaches the highest F1
-    iso-contour -- the tangency point.
-
-    Written out here rather than imported from sklearn for the same reason
-    heads.macro_f1 is: the module has to stay importable without pulling in
-    anything heavy. Matches f1_score(y == 0, pred == 0, zero_division=0).
-
-    Note what it ignores: the semantic class contributes nothing. Sending
-    every query to bm25 scores 2*prev/(1 + prev) here -- around 0.59 at a
-    bm25 prevalence of 0.42 -- which a weak classifier can easily fail to
-    beat. That degenerate policy is deliberately in the search grid rather
-    than excluded, and train() warns when it wins, because a threshold
-    tuned on this criterion collapsing to "always bm25" is a result about
-    the head, not a bug in the search.
-    """
-    pred, y_true = np.asarray(pred), np.asarray(y_true)
-    tp = int(((pred == 0) & (y_true == 0)).sum())
-    fp = int(((pred == 0) & (y_true != 0)).sum())
-    fn = int(((pred != 0) & (y_true == 0)).sum())
-    denom = 2 * tp + fp + fn
-    return 2 * tp / denom if denom else 0.0
-
-
-# criterion name -> (pred, y_true) -> higher is better.
-THRESHOLD_SCORERS = {"f1": macro_f1, "f1-bm25": f1_bm25}
-
-
-def tune_threshold(p_semantic, y_true, criterion="f1"):
-    """
-    The threshold on P(semantic) that maximises `criterion` on a held-out
-    set.
+    The threshold on P(semantic) that maximises macro F1 on a held-out set.
 
     This is the plug-in rule, and it is deliberately NOT a change of
     training objective. Cross-entropy is a proper scoring rule, so the head
@@ -112,7 +84,7 @@ def tune_threshold(p_semantic, y_true, criterion="f1"):
     classifier is a threshold on exactly that posterior (Koyejo et al.
     2014, "Consistent Binary Classification with Generalized Performance
     Metrics"). Estimating the posterior well and then choosing the
-    threshold is therefore consistent for the F-measure, while optimising a
+    threshold is therefore consistent for macro F1, while optimising a
     differentiable F1 surrogate buys nothing asymptotically and destroys
     the calibration the threshold search -- and the confidence-gated
     variants -- rely on.
@@ -129,13 +101,11 @@ def tune_threshold(p_semantic, y_true, criterion="f1"):
 
     :param p_semantic: P(class 1) per query, as predict_proba returns it.
     :param y_true: encoded labels, 0 = bm25, 1 = semantic.
-    :param criterion: a key of THRESHOLD_SCORERS.
-    :returns: (threshold, its score, the score at 0.5)
+    :returns: (threshold, its macro F1, the macro F1 at 0.5)
     """
-    score_of = THRESHOLD_SCORERS[criterion]
     p = np.asarray(p_semantic, dtype=float)
     y = np.asarray(y_true)
-    base = float(score_of((p >= DEFAULT_THRESHOLD).astype(int), y))
+    base = float(macro_f1((p >= DEFAULT_THRESHOLD).astype(int), y))
     uniq = np.unique(p)
     if len(uniq) < 2:
         # A constant predictor: there is nothing to separate, and every
@@ -145,12 +115,14 @@ def tune_threshold(p_semantic, y_true, criterion="f1"):
     grid = np.concatenate(([uniq[0] - 1e-6],
                            (uniq[:-1] + uniq[1:]) / 2.0,
                            [uniq[-1] + 1e-6]))
-    scores = np.array([score_of((p >= t).astype(int), y) for t in grid])
+    scores = np.array([macro_f1((p >= t).astype(int), y) for t in grid])
     best = float(scores.max())
-    # The optimum is a plateau, and there can be several of them: neither
-    # criterion is unimodal in the threshold, so the tied candidates need
-    # not be contiguous and their median could easily fall in a gap between
-    # two plateaux, where the score is NOT the maximum. So: split the tied
+    # The optimum is a plateau, and there can be several of them: macro F1
+    # is not unimodal in the threshold -- it averages the F1 of two classes
+    # whose precision-recall curves move in opposite directions as the
+    # threshold rises -- so the tied candidates need not be contiguous and
+    # their median could easily fall in a gap between two plateaux, where
+    # the score is NOT the maximum. So: split the tied
     # candidates into runs of adjacent grid points, keep the widest run --
     # the flattest part of the optimum, and so the operating point least
     # likely to be an artefact of a handful of dev queries -- and take its
@@ -249,10 +221,8 @@ class NeuralRouter:
             has already gone stale twice after the training set changed, and
             a validation set is small enough that re-encoding it costs
             nothing.
-        :param threshold_criterion: what the decision threshold is chosen on
-            using eval_df -- "f1" for macro F1, "f1-bm25" for the F1 of the
-            bm25 class alone, "none" to keep the 0.5 of argmax. Anything but
-            "none" needs eval_df.
+        :param threshold_criterion: "f1" chooses the decision threshold on
+            eval_df by maximising macro F1; "none" keeps 0.5. Needs eval_df.
         """
         X = self.embed(train_df["query"], cache_path)
         y = encode_labels(train_df["label"])
@@ -298,28 +268,18 @@ class NeuralRouter:
 
         self.head = head.fit(X, y, **fit_kwargs)
         self._set_threshold(DEFAULT_THRESHOLD)
-        if threshold_criterion != "none":
+        if threshold_criterion == "f1":
             if X_dev is None:
-                print(f"--tune-threshold {threshold_criterion} needs --dev; "
-                      "keeping the 0.5 of argmax")
+                print("--tune-threshold f1 needs --dev; keeping the 0.5 of argmax")
             else:
                 p_dev = self.head.predict_proba(X_dev)[:, 1]
-                thr, tuned, base = tune_threshold(p_dev, y_dev, threshold_criterion)
+                thr, tuned, base = tune_threshold_f1(p_dev, y_dev)
                 self._set_threshold(thr)
-                pred = (p_dev >= thr).astype(int)
-                n_bm25 = int((pred == 0).sum())
-                print(f"threshold tuned on {len(y_dev)} dev queries "
-                      f"({threshold_criterion}): "
+                n_bm25 = int((p_dev < thr).sum())
+                print(f"threshold tuned on {len(y_dev)} dev queries: "
                       f"{DEFAULT_THRESHOLD:.2f} -> {thr:.4f}   "
-                      f"{threshold_criterion} {base:.4f} -> {tuned:.4f}   "
+                      f"macro F1 {base:.4f} -> {tuned:.4f}   "
                       f"({n_bm25}/{len(y_dev)} dev queries sent to bm25)")
-                # Both criteria at the chosen point, whichever was optimised.
-                # Tuning on "f1-bm25" says nothing about the semantic class,
-                # so the macro figure is how much was paid for it -- and it
-                # is the number the thesis reports.
-                print(f"  at that threshold: macro F1 "
-                      f"{macro_f1(pred, y_dev):.4f}   "
-                      f"F1(bm25) {f1_bm25(pred, y_dev):.4f}")
                 if n_bm25 in (0, len(y_dev)):
                     # The search reached an endpoint of the grid: the head
                     # never separates the classes well enough for any split
@@ -413,17 +373,13 @@ def main():
                              "near-ties stop driving the gradient without needing an "
                              "epsilon filter. Needs the ndcg columns in the parquets")
     parser.add_argument("--tune-threshold", default="none", choices=THRESHOLD_CRITERIA,
-                        help="how the decision threshold on P(semantic) is chosen on "
-                             "--dev, instead of the 0.5 that argmax implies. 'f1' "
-                             "maximises macro F1; 'f1-bm25' maximises the F1 of the "
-                             "bm25 class alone, i.e. it picks the point of the bm25 "
-                             "precision-recall curve with the highest F1 -- which "
-                             "ignores the semantic class entirely, so check the macro "
-                             "figure it prints alongside; 'none' keeps 0.5. Either way "
-                             "this is the plug-in route: the loss stays cross-entropy, "
-                             "which estimates the posterior, and only the operating "
-                             "point moves. The threshold is saved inside the head, so "
-                             "the evaluator picks it up with no flag of its own. Needs "
+                        help="'f1' picks the decision threshold on P(semantic) that "
+                             "maximises macro F1 on --dev, instead of the 0.5 that "
+                             "argmax implies; 'none' keeps 0.5. This is the plug-in "
+                             "route to macro F1: the loss stays cross-entropy, which "
+                             "estimates the posterior, and only the operating point "
+                             "moves. The threshold is saved inside the head, so the "
+                             "evaluator picks it up with no flag of its own. Needs "
                              "--dev")
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--head-batch-size", type=int, default=1024,
