@@ -15,7 +15,7 @@ sentence vector is formed.
 
 Nothing here touches neural_routing.py or heads.py: the frozen router keeps
 working exactly as before, and `validation_metrics` is imported from
-heads.py so the gain reported by the two is the same quantity on the same
+heads.py so the nDCG reported by the two is the same quantity on the same
 scale.
 
 Usage:
@@ -37,9 +37,9 @@ from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warm
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.feature_groups import ID2LABEL, encode_labels
-# Same gain / precision / recall summary the frozen router prints, so the
+# Same nDCG / precision / recall summary the frozen router prints, so the
 # two routers are read off the same scale.
-from routing.heads import validation_metrics
+from routing.heads import SELECT_ON, SMOOTH_WINDOW, validation_metrics
 
 MODEL_PATH = "./distilbert-router-base"
 CHECKPOINTS_DIR = Path("./artifacts/finetuned")
@@ -136,7 +136,7 @@ def make_collate(tokenizer, max_length=32):
 
 
 @torch.no_grad()
-def evaluate(model, loader, loss_fn, device, eval_gap=None):
+def evaluate(model, loader, loss_fn, device, eval_ndcg=None):
     """Validation pass. Returns (mean loss, validation_metrics dict)."""
     model.eval()
     total_loss, n = 0.0, 0
@@ -152,13 +152,14 @@ def evaluate(model, loader, loss_fn, device, eval_gap=None):
         preds.append(logits.argmax(dim=1).cpu().numpy())
         y_true.append(labels.cpu().numpy())
     preds, y_true = np.concatenate(preds), np.concatenate(y_true)
-    return total_loss / max(n, 1), validation_metrics(preds, y_true, eval_gap)
+    return total_loss / max(n, 1), validation_metrics(preds, y_true, eval_ndcg)
 
 
 def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
           encoder_lr=2e-5, head_lr=1e-3, hidden_dim=256, dropout=0.1,
           max_length=32, eval_every=500, warmup_ratio=0.06,
           class_weight=True, trainable_layers=None, out_path=None, seed=42,
+          select_on="loss",
           verbose=True):
     """
     Fits the whole network, saves a torch checkpoint, and writes the
@@ -170,15 +171,22 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
         optional here: with the encoder unfrozen there is far more to
         overfit than in the frozen setup, and with noisy labels a held-out
         set is the only guard. If it carries ndcg_bm25 / ndcg_semantic the
-        routing gain is reported alongside the loss -- reported only, never
-        selected on: the gain is a high-variance statistic and picking the
-        best of many evaluations on it mostly picks the lucky one.
+        router's own nDCG@10 is reported alongside the loss.
+    :param select_on: which checkpoint to keep -- "loss" the lowest
+        validation cross-entropy, "ndcg" the highest mean nDCG@10 of the
+        router, "f1" the highest macro F1. The two maximised criteria are
+        averaged over the last SMOOTH_WINDOW validations, because the
+        maximum over many evaluations of a noisy statistic mostly picks the
+        lucky one; the loss needs no such damping, being an average over
+        every validation query.
 
     There is no early stopping: the run always completes `epochs` epochs.
     The validations decide which state is kept, never when to stop, so the
     training curve is always complete and two configurations are directly
     comparable over the same step grid.
     """
+    if select_on not in SELECT_ON:
+        raise ValueError(f"select_on must be one of {SELECT_ON}, got {select_on!r}")
     torch.manual_seed(seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -198,12 +206,18 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     val_loader = DataLoader(QueryDataset(eval_df["query"], y_val),
                             batch_size=256, shuffle=False, collate_fn=collate)
 
-    eval_gap = None
+    # Both columns, not their difference: every reported figure scores each
+    # query with the system the router chose for it.
+    eval_ndcg = None
     if {"ndcg_bm25", "ndcg_semantic"} <= set(eval_df.columns):
-        eval_gap = (eval_df["ndcg_bm25"] - eval_df["ndcg_semantic"]).to_numpy()
+        eval_ndcg = (eval_df["ndcg_bm25"].to_numpy(),
+                     eval_df["ndcg_semantic"].to_numpy())
+    elif select_on == "ndcg":
+        raise ValueError("--select-on ndcg needs ndcg_bm25 / ndcg_semantic in "
+                         "the dev parquet")
     else:
         print("the eval set has no ndcg_bm25 / ndcg_semantic columns, "
-              "so the routing gain cannot be reported")
+              "so the router's nDCG cannot be reported")
 
     # Unweighted cross-entropy on a skewed set rewards exactly the collapse
     # onto the majority class the frozen router already shows, and an
@@ -231,8 +245,16 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     scheduler = get_linear_schedule_with_warmup(
         optimizer, int(total_steps * warmup_ratio), total_steps)
 
-    best_loss, best_state, step = float("inf"), None, 0
-    out_path = Path(out_path or CHECKPOINTS_DIR / "router_distilbert_e2e.pt")
+    select_key = select_on if select_on != "loss" else None
+    seen = []
+    best_score, best_state, step = -float("inf"), None, 0
+    # The criterion is part of the default name: without it a run kept on
+    # macro F1 would overwrite one kept on the loss, and the two are
+    # different systems. "loss" adds no suffix, so checkpoints written before
+    # this flag existed keep their name.
+    suffix = "" if select_on == "loss" else f"_{select_on}"
+    out_path = Path(out_path
+                    or CHECKPOINTS_DIR / f"router_distilbert_e2e{suffix}.pt")
     # One row per validation. Kept in memory and dumped at the end, so a run
     # that is killed halfway loses the curves -- acceptable, since the rows
     # are also printed as they are produced.
@@ -258,7 +280,7 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
             # to choose from.
             if step % eval_every == 0:
                 val_loss, stats = evaluate(model, val_loader, loss_fn,
-                                           device, eval_gap)
+                                           device, eval_ndcg)
                 history.append({"step": step, "epoch": epoch + 1,
                                 "val_loss": val_loss, **stats})
                 if verbose:
@@ -266,25 +288,31 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
                           f"acc {stats['accuracy']:.3f}  routed {stats['routed']:>5}  "
                           f"P(bm25) {stats['precision_bm25']:.3f}  "
                           f"R(bm25) {stats['recall_bm25']:.3f}  "
-                          f"gain {stats['gain']:+.4f}", flush=True)
+                          f"f1 {stats['f1']:.3f}  "
+                          f"ndcg {stats['ndcg']:.4f}", flush=True)
                 # Checkpoint selection only: training always runs to the end
                 # of the requested epochs. Two configurations then produce
                 # curves of the same length over the same step grid, which
                 # is what makes them comparable -- a run truncated early
                 # would have to be compared against a longer one.
-                if val_loss < best_loss - 1e-4:
-                    best_loss = val_loss
+                if select_key is not None:
+                    seen.append(stats[select_key])
+                score = (float(np.mean(seen[-SMOOTH_WINDOW:])) if select_key
+                         else -val_loss)
+                if score > best_score + 1e-4:
+                    best_score = score
                     best_state = {k: v.detach().cpu().clone()
                                   for k, v in model.state_dict().items()}
 
     # A run shorter than eval_every steps never validated; keep its final
     # state rather than saving nothing.
     if best_state is None:
-        val_loss, stats = evaluate(model, val_loader, loss_fn, device, eval_gap)
+        val_loss, stats = evaluate(model, val_loader, loss_fn, device, eval_ndcg)
         history.append({"step": step, "epoch": epochs, "val_loss": val_loss,
                         **stats})
         print(f"  final  val_loss {val_loss:.4f}  acc {stats['accuracy']:.3f}  "
-              f"routed {stats['routed']}  gain {stats['gain']:+.4f}", flush=True)
+              f"routed {stats['routed']}  f1 {stats['f1']:.3f}  "
+              f"ndcg {stats['ndcg']:.4f}", flush=True)
     else:
         model.load_state_dict(best_state)
 
@@ -398,6 +426,12 @@ def main():
                              "look identical")
     parser.add_argument("--no-class-weight", action="store_true",
                         help="disable the balanced class weights")
+    parser.add_argument("--select-on", default="loss", choices=SELECT_ON,
+                        help="which checkpoint to keep: 'loss' the lowest validation "
+                             "cross-entropy, 'ndcg' the highest mean nDCG@10 of the "
+                             "router on --dev, 'f1' the highest macro F1. The two "
+                             "maximised criteria are averaged over the last few "
+                             "validations")
     parser.add_argument("--seed", type=int, default=42,
                         help="fine-tuning on small sets is seed-sensitive; report "
                              "several seeds rather than one")
@@ -418,6 +452,7 @@ def main():
           eval_every=args.eval_every, warmup_ratio=args.warmup_ratio,
           class_weight=not args.no_class_weight,
           trainable_layers=args.trainable_layers, out_path=args.out,
+          select_on=args.select_on,
           seed=args.seed)
 
 

@@ -14,7 +14,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.feature_groups import ID2LABEL, encode_labels
 # Defined in its own module so pickle records it as routing.heads.TorchMLPHead
 # instead of __main__.TorchMLPHead, which only this script could reload.
-from routing.heads import LOSSES, SELECT_ON, TorchMLPHead
+from routing.heads import LOSSES, SELECT_ON, TorchMLPHead, macro_f1
 
 # encoder -> (path, query prefix, whether to L2-normalise)
 #
@@ -43,6 +43,123 @@ HEADS = ("logreg", "mlp")
 HEADS_DIR = Path("./artifacts/heads")
 EMBEDDINGS_DIR = Path("./artifacts/embeddings")
 PLOTS_DIR = Path("./artifacts/plots")
+
+# How the decision threshold on P(semantic) is chosen once the head is
+# trained. "none" keeps 0.5, which is what argmax over the two softmax
+# outputs does and what every run before this flag existed did. "f1" picks
+# the threshold that maximises macro F1 on --dev; "f1-bm25" the one that
+# maximises the F1 of the bm25 class alone -- geometrically, the point of
+# the bm25 precision-recall curve that touches the highest F1 iso-contour,
+# which is the curve heads.plot_diagnostics already draws.
+THRESHOLD_CRITERIA = ("none", "f1", "f1-bm25")
+
+# The threshold of plain argmax, and the fallback whenever tuning is off or
+# impossible.
+DEFAULT_THRESHOLD = 0.5
+
+# The tuned threshold is stored on the fitted head rather than on the
+# router, so joblib carries it inside the same artifact: whoever reloads
+# the head (evaluator.py, the ensemble and confidence routers, an analysis
+# notebook) gets the decision rule the threshold belongs to, instead of a
+# head whose operating point silently reverts to 0.5. The attribute is set
+# from here, so heads.py stays untouched and an artifact trained before
+# this existed still loads -- getattr just falls back to 0.5.
+THRESHOLD_ATTR = "decision_threshold_"
+
+
+def f1_bm25(pred, y_true):
+    """
+    F1 of the bm25 class alone, i.e. binary F1 with class 0 as positive.
+
+    This is the quantity the bm25 precision-recall curve is drawn in: a
+    threshold rule is one point (recall, precision) on that curve, and its
+    F1 is the harmonic mean of the two coordinates. Maximising it therefore
+    means picking the point of the curve that reaches the highest F1
+    iso-contour -- the tangency point.
+
+    Written out here rather than imported from sklearn for the same reason
+    heads.macro_f1 is: the module has to stay importable without pulling in
+    anything heavy. Matches f1_score(y == 0, pred == 0, zero_division=0).
+
+    Note what it ignores: the semantic class contributes nothing. Sending
+    every query to bm25 scores 2*prev/(1 + prev) here -- around 0.59 at a
+    bm25 prevalence of 0.42 -- which a weak classifier can easily fail to
+    beat. That degenerate policy is deliberately in the search grid rather
+    than excluded, and train() warns when it wins, because a threshold
+    tuned on this criterion collapsing to "always bm25" is a result about
+    the head, not a bug in the search.
+    """
+    pred, y_true = np.asarray(pred), np.asarray(y_true)
+    tp = int(((pred == 0) & (y_true == 0)).sum())
+    fp = int(((pred == 0) & (y_true != 0)).sum())
+    fn = int(((pred != 0) & (y_true == 0)).sum())
+    denom = 2 * tp + fp + fn
+    return 2 * tp / denom if denom else 0.0
+
+
+# criterion name -> (pred, y_true) -> higher is better.
+THRESHOLD_SCORERS = {"f1": macro_f1, "f1-bm25": f1_bm25}
+
+
+def tune_threshold(p_semantic, y_true, criterion="f1"):
+    """
+    The threshold on P(semantic) that maximises `criterion` on a held-out
+    set.
+
+    This is the plug-in rule, and it is deliberately NOT a change of
+    training objective. Cross-entropy is a proper scoring rule, so the head
+    estimates P(semantic | query); for an F-measure the Bayes-optimal
+    classifier is a threshold on exactly that posterior (Koyejo et al.
+    2014, "Consistent Binary Classification with Generalized Performance
+    Metrics"). Estimating the posterior well and then choosing the
+    threshold is therefore consistent for the F-measure, while optimising a
+    differentiable F1 surrogate buys nothing asymptotically and destroys
+    the calibration the threshold search -- and the confidence-gated
+    variants -- rely on.
+
+    The grid is every midpoint between two adjacent predicted
+    probabilities. As the threshold sweeps [0, 1] there are at most n + 1
+    distinct prediction vectors, and they change only when it crosses a
+    predicted probability, so this grid enumerates every threshold rule
+    that exists: the optimum is found exactly rather than approximated on a
+    linspace. The two extremes are included so the degenerate all-bm25 and
+    all-semantic policies are in the search rather than excluded by
+    construction: if the head has no signal, the honest answer is that one
+    of them wins.
+
+    :param p_semantic: P(class 1) per query, as predict_proba returns it.
+    :param y_true: encoded labels, 0 = bm25, 1 = semantic.
+    :param criterion: a key of THRESHOLD_SCORERS.
+    :returns: (threshold, its score, the score at 0.5)
+    """
+    score_of = THRESHOLD_SCORERS[criterion]
+    p = np.asarray(p_semantic, dtype=float)
+    y = np.asarray(y_true)
+    base = float(score_of((p >= DEFAULT_THRESHOLD).astype(int), y))
+    uniq = np.unique(p)
+    if len(uniq) < 2:
+        # A constant predictor: there is nothing to separate, and every
+        # threshold either side of the single value gives one of the two
+        # degenerate policies. Not worth reporting as a tuned threshold.
+        return DEFAULT_THRESHOLD, base, base
+    grid = np.concatenate(([uniq[0] - 1e-6],
+                           (uniq[:-1] + uniq[1:]) / 2.0,
+                           [uniq[-1] + 1e-6]))
+    scores = np.array([score_of((p >= t).astype(int), y) for t in grid])
+    best = float(scores.max())
+    # The optimum is a plateau, and there can be several of them: neither
+    # criterion is unimodal in the threshold, so the tied candidates need
+    # not be contiguous and their median could easily fall in a gap between
+    # two plateaux, where the score is NOT the maximum. So: split the tied
+    # candidates into runs of adjacent grid points, keep the widest run --
+    # the flattest part of the optimum, and so the operating point least
+    # likely to be an artefact of a handful of dev queries -- and take its
+    # middle, which sits as far as possible from the two decision flips
+    # that bound it.
+    tied = np.flatnonzero(scores >= best - 1e-12)
+    runs = np.split(tied, np.flatnonzero(np.diff(tied) > 1) + 1)
+    widest = max(runs, key=len)
+    return float(np.median(grid[widest])), best, float(base)
 
 
 class NeuralRouter:
@@ -115,22 +232,27 @@ class NeuralRouter:
             return LogisticRegression(max_iter=1000)
         return TorchMLPHead(**self.head_params)
 
-    def train(self, train_df, cache_path=None, eval_df=None):
+    def train(self, train_df, cache_path=None, eval_df=None,
+              threshold_criterion="none"):
         """
         Fits the head and saves it. Deliberately reports nothing beyond the
-        per-epoch validation line: the two routers were previously scored on
-        different sets here (this one on dev, the feature router on a
-        held-out slice of the training pool), which made their numbers look
-        comparable when they were not. All evaluation goes through
-        evaluation/evaluator.py, where every system is measured on the same
-        queries.
+        per-epoch validation line and, when tuning is on, the threshold
+        search: the two routers were previously scored on different sets
+        here (this one on dev, the feature router on a held-out slice of the
+        training pool), which made their numbers look comparable when they
+        were not. All evaluation goes through evaluation/evaluator.py, where
+        every system is measured on the same queries.
 
-        :param eval_df: labelled queries used for early stopping instead of
-            a slice of the training data. Its embeddings are deliberately
-            NOT cached: the training cache is keyed on the encoder alone and
+        :param eval_df: labelled queries used for early stopping, and for
+            the threshold search. Its embeddings are deliberately NOT
+            cached: the training cache is keyed on the encoder alone and
             has already gone stale twice after the training set changed, and
             a validation set is small enough that re-encoding it costs
             nothing.
+        :param threshold_criterion: what the decision threshold is chosen on
+            using eval_df -- "f1" for macro F1, "f1-bm25" for the F1 of the
+            bm25 class alone, "none" to keep the 0.5 of argmax. Anything but
+            "none" needs eval_df.
         """
         X = self.embed(train_df["query"], cache_path)
         y = encode_labels(train_df["label"])
@@ -152,12 +274,20 @@ class NeuralRouter:
                     "--loss weighted needs ndcg_bm25 / ndcg_semantic in the "
                     "training parquet; regenerate it with data/label_generator.py")
             fit_kwargs["train_ndcg"] = ndcg_pair(train_df)
+        # Encoded once and reused for both early stopping and the threshold
+        # search, so the dev queries are never embedded twice -- and so the
+        # linear probe, which has no early stopping, still gets a tuned
+        # threshold. That combination is the purest form of the plug-in
+        # method: a calibrated probability estimate plus a threshold.
+        X_dev = y_dev = None
         if eval_df is not None:
+            X_dev = self.embed(eval_df["query"])
+            y_dev = encode_labels(eval_df["label"]).to_numpy()
             if not isinstance(head, TorchMLPHead):
-                print("head='logreg' has no early stopping; the eval set is ignored")
+                print("head='logreg' has no early stopping; the eval set is used "
+                      "only for the decision threshold")
             else:
-                fit_kwargs["eval_set"] = (self.embed(eval_df["query"]),
-                                          encode_labels(eval_df["label"]).to_numpy())
+                fit_kwargs["eval_set"] = (X_dev, y_dev)
                 if {"ndcg_bm25", "ndcg_semantic"} <= set(eval_df.columns):
                     # Both columns, so each validation query can be scored with
                     # whichever system the router picked for it.
@@ -167,10 +297,61 @@ class NeuralRouter:
                           "so the router's nDCG cannot be reported")
 
         self.head = head.fit(X, y, **fit_kwargs)
+        self._set_threshold(DEFAULT_THRESHOLD)
+        if threshold_criterion != "none":
+            if X_dev is None:
+                print(f"--tune-threshold {threshold_criterion} needs --dev; "
+                      "keeping the 0.5 of argmax")
+            else:
+                p_dev = self.head.predict_proba(X_dev)[:, 1]
+                thr, tuned, base = tune_threshold(p_dev, y_dev, threshold_criterion)
+                self._set_threshold(thr)
+                pred = (p_dev >= thr).astype(int)
+                n_bm25 = int((pred == 0).sum())
+                print(f"threshold tuned on {len(y_dev)} dev queries "
+                      f"({threshold_criterion}): "
+                      f"{DEFAULT_THRESHOLD:.2f} -> {thr:.4f}   "
+                      f"{threshold_criterion} {base:.4f} -> {tuned:.4f}   "
+                      f"({n_bm25}/{len(y_dev)} dev queries sent to bm25)")
+                # Both criteria at the chosen point, whichever was optimised.
+                # Tuning on "f1-bm25" says nothing about the semantic class,
+                # so the macro figure is how much was paid for it -- and it
+                # is the number the thesis reports.
+                print(f"  at that threshold: macro F1 "
+                      f"{macro_f1(pred, y_dev):.4f}   "
+                      f"F1(bm25) {f1_bm25(pred, y_dev):.4f}")
+                if n_bm25 in (0, len(y_dev)):
+                    # The search reached an endpoint of the grid: the head
+                    # never separates the classes well enough for any split
+                    # to beat sending everything one way. Worth shouting
+                    # about, because the router has stopped routing.
+                    print("  WARNING: the tuned threshold is degenerate -- every "
+                          "dev query goes to one system, so the router is not "
+                          "routing. Read this as a result about the head, not "
+                          "as an operating point to report")
+                # Tuned on the same split that early stopping selected the
+                # checkpoint on, so these numbers are optimistic by exactly
+                # as much as any other dev figure. The honest reading is
+                # what the evaluator reports on the test set.
+                print("  (dev figures -- the threshold is a fitted parameter, "
+                      "so read it on test)")
         Path(self.model_dir).parent.mkdir(parents=True, exist_ok=True)
         joblib.dump(self.head, self.model_dir)
         print(f"head saved to {self.model_dir}")
         return self.head
+
+    def _set_threshold(self, value):
+        setattr(self.head, THRESHOLD_ATTR, float(value))
+
+    def decision_threshold(self):
+        """
+        P(semantic) at or above which a query goes to the dense retriever.
+
+        Read off the fitted head, so a reloaded artifact keeps the operating
+        point it was tuned to; 0.5 for heads trained before --tune-threshold
+        existed, which is what argmax gave them.
+        """
+        return float(getattr(self.classifier(), THRESHOLD_ATTR, DEFAULT_THRESHOLD))
 
     def classifier(self):
         if self.head is None:
@@ -182,7 +363,11 @@ class NeuralRouter:
         return self.classifier().predict_proba(self.embed(queries))[:, 1]
 
     def route_batch(self, queries):
-        return [ID2LABEL[int(p)] for p in self.classifier().predict(self.embed(queries))]
+        # Thresholded rather than head.predict(), which is an argmax and so
+        # is nailed to 0.5. With an untuned head the two agree exactly, so
+        # nothing changes for the runs that came before.
+        p = self.classifier().predict_proba(self.embed(queries))[:, 1]
+        return [ID2LABEL[int(v)] for v in (p >= self.decision_threshold())]
 
     def transformer(self):
         return pt.apply.generic(
@@ -227,6 +412,19 @@ def main():
                              "cost-sensitive form of maximising the routing gain -- "
                              "near-ties stop driving the gradient without needing an "
                              "epsilon filter. Needs the ndcg columns in the parquets")
+    parser.add_argument("--tune-threshold", default="none", choices=THRESHOLD_CRITERIA,
+                        help="how the decision threshold on P(semantic) is chosen on "
+                             "--dev, instead of the 0.5 that argmax implies. 'f1' "
+                             "maximises macro F1; 'f1-bm25' maximises the F1 of the "
+                             "bm25 class alone, i.e. it picks the point of the bm25 "
+                             "precision-recall curve with the highest F1 -- which "
+                             "ignores the semantic class entirely, so check the macro "
+                             "figure it prints alongside; 'none' keeps 0.5. Either way "
+                             "this is the plug-in route: the loss stays cross-entropy, "
+                             "which estimates the posterior, and only the operating "
+                             "point moves. The threshold is saved inside the head, so "
+                             "the evaluator picks it up with no flag of its own. Needs "
+                             "--dev")
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--head-batch-size", type=int, default=1024,
                         help="examples per gradient step. On a small training set the "
@@ -278,7 +476,8 @@ def main():
     # silence whenever the two files happened to have the same length.
     cache = None if args.no_cache else str(
         EMBEDDINGS_DIR / f"query_emb_{args.encoder}_{Path(args.train).stem}.npy")
-    router.train(train_df, cache_path=cache, eval_df=eval_df)
+    router.train(train_df, cache_path=cache, eval_df=eval_df,
+                 threshold_criterion=args.tune_threshold)
 
 
 if __name__ == "__main__":
