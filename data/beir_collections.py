@@ -17,10 +17,18 @@ millions of passages -- each would cost more to encode than all six of
 these combined.
 
 Two datasets from the BEIR list are deliberately absent:
-  * msmarco -- it's the training collection, so it cannot be part of a
-    zero-shot claim. Report it separately as the in-domain reference.
+  * msmarco -- too large to index for the value of one more row, now that it
+    is no longer the training collection either.
   * cqadupstack -- it's 12 sub-forums that BEIR convention averages over,
     a disproportionate amount of plumbing for one row in the results table.
+
+NFCorpus is a third case and is handled differently. It used to be one of
+the zero-shot targets, back when the routers were trained on MS MARCO; it is
+now the training collection, so it cannot be part of a zero-shot claim. It
+stays reachable through ALL_COLLECTIONS -- the in-domain row is what the
+transfer numbers are read against, and a table without it says nothing --
+but it is out of the default target list, so it can never be averaged into
+the zero-shot figure by accident.
 """
 from pathlib import Path
 
@@ -32,7 +40,18 @@ BEIR_ROOT = BASE / "data" / "beir_datasets"
 INDEX_ROOT = BASE / "indexes"
 RESULTS_ROOT = BASE / "results"
 
-ZERO_SHOT_COLLECTIONS = ["scifact", "nfcorpus", "fiqa", "arguana", "scidocs", "trec-covid"]
+# The collection the routers are trained on: in-domain, never a zero-shot
+# target. Kept as a name rather than a bare string in the lists below so the
+# two roles cannot drift apart if the training collection changes again.
+TRAINING_COLLECTION = "nfcorpus"
+
+# The zero-shot targets: nothing here was seen during training.
+ZERO_SHOT_COLLECTIONS = ["scifact", "fiqa", "arguana", "scidocs", "trec-covid"]
+
+# Everything the runner will accept on --only, training collection included,
+# so the in-domain reference row can be produced by the same code path as
+# the targets -- but only when asked for by name.
+ALL_COLLECTIONS = ZERO_SHOT_COLLECTIONS + [TRAINING_COLLECTION]
 
 
 class Collection:
