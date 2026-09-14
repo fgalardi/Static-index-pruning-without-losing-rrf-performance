@@ -24,6 +24,9 @@ Usage:
     python -m routing.neural_routing_full --dev ... --max-train 3000 --epochs 15
     python -m routing.neural_routing_full --dev ... --select-on f1 \
         --tune-threshold f1 --no-class-weight
+    python -m routing.neural_routing_full --dev ... --trainable-layers 2 \
+        --reinit-top-layers          # control: same run without the pretrained
+                                     # weights in the blocks being trained
 """
 import argparse
 import os
@@ -118,7 +121,7 @@ class DistilBertRouter(torch.nn.Module):
         out = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
         return self.head(mean_pool(out.last_hidden_state, attention_mask))
 
-    def freeze_encoder_below(self, n_trainable_layers):
+    def freeze_encoder_below(self, n_trainable_layers, reinit=False):
         """Partial fine-tuning: keep only the top N transformer blocks
         trainable.
 
@@ -133,15 +136,85 @@ class DistilBertRouter(torch.nn.Module):
         n_trainable_layers=0 freezes it entirely, which reproduces the
         frozen probe (useful as a sanity check that this file and
         neural_routing.py agree).
+
+        :param reinit: discard the pretrained weights of those top blocks
+            and re-initialise them from the model's own scheme, so they are
+            learned from this task alone. Ported from neural_routing_reg.py
+            unchanged in substance, so "re-initialised top layers" means the
+            same thing in the gap regressor and here.
+
+            This is a CONTROL, not a tuning knob: if a router whose top
+            blocks start from noise matches one that starts from the
+            pretrained weights, the pretrained representation was
+            contributing nothing and the model is running on surface
+            features -- the standing hypothesis, given that a word count
+            matches the gap router's nDCG. It is also a known few-sample
+            fine-tuning technique, the topmost blocks being the ones most
+            specialised to the masked-language-modelling objective.
+
+            Expect it to be worse: two DistilBERT blocks are ~14M
+            parameters against ~2.6k training queries, and the frozen blocks
+            below now feed their output through random weights.
+
+            Requires n_trainable_layers > 0. With the whole encoder
+            trainable (None) there is no "top" to single out, and with 0
+            nothing above the frozen part exists -- in both cases the flag
+            would be a silent no-op, which is exactly the failure mode
+            _reinit_blocks below refuses to allow.
         """
+        if reinit and not n_trainable_layers:
+            raise ValueError(
+                "reinit needs --trainable-layers N with N > 0: it re-initialises "
+                "the trainable top blocks, and with the whole encoder trainable "
+                "(default) or fully frozen (0) there are none to re-initialise. "
+                "Refusing rather than silently ignoring the flag, because the run "
+                "would then look like a control and be a duplicate")
         if n_trainable_layers is None:
             return
         for p in self.encoder.parameters():
             p.requires_grad = False
         if n_trainable_layers > 0:
-            for block in self.encoder.transformer.layer[-n_trainable_layers:]:
+            blocks = list(self.encoder.transformer.layer[-n_trainable_layers:])
+            for block in blocks:
                 for p in block.parameters():
                     p.requires_grad = True
+            if reinit:
+                self._reinit_blocks(blocks)
+
+    @staticmethod
+    def _reinit_one(module, std):
+        """
+        The model's own initialisation scheme, written out explicitly:
+        normal(0, initializer_range) for Linear weights with zero bias, and
+        ones/zeros for LayerNorm.
+
+        Spelled out rather than delegated to the encoder's _init_weights,
+        which silently did nothing on this version of transformers -- and a
+        no-op here is invisible: the run trains normally, reports normal
+        numbers, and looks like a control that it is not.
+        """
+        if isinstance(module, torch.nn.Linear):
+            module.weight.data.normal_(mean=0.0, std=std)
+            if module.bias is not None:
+                module.bias.data.zero_()
+        elif isinstance(module, torch.nn.LayerNorm):
+            module.weight.data.fill_(1.0)
+            module.bias.data.zero_()
+
+    def _reinit_blocks(self, blocks):
+        std = getattr(self.encoder.config, "initializer_range", 0.02)
+        # Snapshot one real weight so the change can be asserted: silence is
+        # the failure mode that matters here.
+        probe = next(m for m in blocks[0].modules()
+                     if isinstance(m, torch.nn.Linear)).weight
+        before = probe.detach().clone()
+        for block in blocks:
+            block.apply(lambda m: self._reinit_one(m, std))
+        if torch.allclose(before, probe.detach()):
+            raise RuntimeError(
+                "re-initialisation left the weights unchanged -- refusing to "
+                "run, because the result would look like a control but be a "
+                "duplicate of the pretrained run")
 
 
 class QueryDataset(Dataset):
@@ -230,7 +303,7 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
           max_length=32, eval_every=500, warmup_ratio=0.06,
           class_weight=True, trainable_layers=None, out_path=None, seed=42,
           select_on="loss", threshold_criterion="none",
-          head_kind="mlp", n_centers=64,
+          head_kind="mlp", n_centers=64, reinit_top=False,
           verbose=True):
     """
     Fits the whole network, saves a torch checkpoint, and writes the
@@ -253,6 +326,11 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     :param head_kind: "mlp" or "rbf" -- see DistilBertRouter. Stored in the
         checkpoint, so FineTunedRouter rebuilds the right shape.
     :param n_centers: radial units, for head_kind="rbf".
+    :param reinit_top: re-initialise the trainable top blocks instead of
+        starting them from the pretrained weights -- see
+        DistilBertRouter.freeze_encoder_below. Requires trainable_layers > 0,
+        and adds "_reinit" to the default checkpoint name so a control run
+        cannot overwrite the run it is meant to be compared against.
     :param threshold_criterion: "f1" replaces the 0.5 of argmax with the
         threshold on P(semantic) that maximises macro F1 on eval_df,
         "accuracy" with the one that maximises the fraction of correct
@@ -286,7 +364,10 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     model = DistilBertRouter(model_path, hidden_dim, dropout,
                              head_kind=head_kind, n_centers=n_centers).to(device)
-    model.freeze_encoder_below(trainable_layers)
+    model.freeze_encoder_below(trainable_layers, reinit=reinit_top)
+    if reinit_top:
+        print(f"top {trainable_layers} encoder block(s) re-initialised: "
+              f"pretrained weights discarded above the frozen part")
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"training {trainable / 1e6:.1f}M parameters on {device}")
 
@@ -350,8 +431,14 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     #
     # --rbf-centers is deliberately NOT in here: sweeping it would still
     # overwrite, so give those runs their own --out.
+    #
+    # "_reinit" is in here for the same reason but more urgently: the control
+    # and the run it is compared against differ in nothing else, so without it
+    # they land on the same file and the comparison quietly becomes a run
+    # against itself.
     suffix = ("" if head_kind == "mlp" else f"_{head_kind}") + \
-             ("" if select_on == "loss" else f"_{select_on}")
+             ("" if select_on == "loss" else f"_{select_on}") + \
+             ("_reinit" if reinit_top else "")
     out_path = Path(out_path
                     or CHECKPOINTS_DIR / f"router_distilbert_e2e{suffix}.pt")
     # One row per validation. Kept in memory and dumped at the end, so a run
@@ -612,6 +699,14 @@ def main():
                              "--no-class-weight: the balanced weights move the "
                              "operating point too, and by distorting the posterior "
                              "the threshold search assumes")
+    parser.add_argument("--reinit-top-layers", action="store_true",
+                        help="discard the pretrained weights of the trainable "
+                             "encoder blocks and learn them from scratch. A "
+                             "control: if the result is unchanged, the pretrained "
+                             "representation was not being used. Requires "
+                             "--trainable-layers N with N > 0, and writes to "
+                             "..._reinit.pt so it cannot overwrite the run it is "
+                             "compared against")
     parser.add_argument("--seed", type=int, default=42,
                         help="fine-tuning on small sets is seed-sensitive; report "
                              "several seeds rather than one")
@@ -634,6 +729,7 @@ def main():
           trainable_layers=args.trainable_layers, out_path=args.out,
           select_on=args.select_on, threshold_criterion=args.tune_threshold,
           head_kind=args.head, n_centers=args.rbf_centers,
+          reinit_top=args.reinit_top_layers,
           seed=args.seed)
 
 
