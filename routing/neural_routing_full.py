@@ -27,6 +27,8 @@ Usage:
     python -m routing.neural_routing_full --dev ... --trainable-layers 2 \
         --reinit-top-layers          # control: same run without the pretrained
                                      # weights in the blocks being trained
+    python -m routing.neural_routing_full --dev ... --loss soft-f1 \
+        --no-class-weight --batch-size 256 --select-on f1 --tune-threshold f1
 """
 import argparse
 import os
@@ -70,6 +72,70 @@ CHECKPOINTS_DIR = Path("./artifacts/finetuned")
 # shows up here and not there would be the surprising result, not the
 # expected one.
 HEAD_KINDS = ("mlp", "rbf")
+
+# Training objective.
+#
+#   "ce"      -- softmax cross-entropy, optionally with balanced class
+#                weights. The default, and what every result so far used.
+#   "soft-f1" -- 1 minus a differentiable macro F1, computed from the
+#                predicted probabilities instead of from hard counts.
+#
+# The reason to want the second one: macro F1 is what --select-on f1 keeps
+# and what --tune-threshold f1 optimises, but cross-entropy is not that
+# quantity, so the run currently trains on one objective and is judged on
+# another, with the threshold search patching the mismatch at the end.
+# soft-f1 trains on the metric itself.
+#
+# MACRO is not a detail here, it is the whole safety property. A binary
+# soft F1 on the positive class alone counts hits on 'semantic' and is blind
+# to what happens on 'bm25', so predicting 'semantic' for every query scores
+# recall 1 and precision equal to the class prior: on a 58/42 split that is
+# F1 = 2(0.58)/1.58 = 0.73, a high number for the exact degenerate solution
+# this whole thesis is fighting. Averaging the two per-class F1s removes the
+# reward -- the bm25 column of a collapsed router is 0.
+LOSSES = ("ce", "soft-f1")
+
+
+class SoftMacroF1Loss(torch.nn.Module):
+    """
+    1 - macro soft F1 over the batch.
+
+    The counts that make up F1 are not differentiable, so each is replaced
+    by its expectation under the predicted distribution: a query with
+    P(semantic)=0.7 contributes 0.7 of a true positive to 'semantic' and 0.3
+    of a false negative, rather than one or the other. At the corners this
+    is exactly F1; in between it is smooth, which is what makes it
+    trainable.
+
+    Two things to know before reading any result from it.
+
+    It is a BATCH statistic and does not decompose over examples, unlike
+    cross-entropy. The gradient for one query depends on every other query
+    in the same batch, so the batch size stops being a pure
+    speed/memory knob and becomes part of the objective: with batch 64 and a
+    42% minority the soft counts rest on ~27 queries, and the estimate is
+    noisy. Prefer a larger --batch-size here than under "ce", and do not
+    compare a soft-f1 run against a "ce" run trained at a different one.
+
+    It is also self-balancing -- treating the classes symmetrically is what
+    the macro average does -- so stacking balanced class weights on top
+    corrects the same skew twice. train() refuses that combination rather
+    than silently dropping one of the two.
+    """
+
+    def __init__(self, eps=1e-7):
+        super().__init__()
+        self.eps = eps
+
+    def forward(self, logits, labels):
+        p = torch.softmax(logits.float(), dim=1)
+        y = torch.nn.functional.one_hot(labels, num_classes=2).to(p.dtype)
+        # Per class, down the batch: (2,) each.
+        tp = (p * y).sum(dim=0)
+        fp = (p * (1.0 - y)).sum(dim=0)
+        fn = ((1.0 - p) * y).sum(dim=0)
+        f1 = (2.0 * tp) / (2.0 * tp + fp + fn + self.eps)
+        return 1.0 - f1.mean()
 
 
 def mean_pool(hidden, attention_mask):
@@ -255,22 +321,39 @@ def make_collate(tokenizer, max_length=32):
 
 @torch.no_grad()
 def evaluate(model, loader, loss_fn, device, eval_ndcg=None):
-    """Validation pass. Returns (mean loss, validation_metrics dict)."""
+    """Validation pass. Returns (loss over the whole eval set, validation_metrics dict).
+
+    The loss is computed ONCE over the concatenated logits, not as a
+    size-weighted mean of per-batch losses. For cross-entropy the two agree
+    exactly, being a mean of per-example terms either way; for SoftMacroF1Loss
+    they do not, because F1 is a ratio of sums and the mean of per-batch
+    ratios is not the ratio over the set. Averaging batches there would make
+    the number that --select-on loss compares depend on how the dev set
+    happened to be cut into batches -- and it would sit on ~64 queries at a
+    time rather than on all of them, which is exactly the noise this file
+    spent the select_on smoothing window trying to get rid of.
+
+    The dev set is a few hundred queries of two floats, so holding the
+    logits costs nothing.
+    """
     model.eval()
-    total_loss, n = 0.0, 0
-    preds, y_true = [], []
+    all_logits, y_true = [], []
     for batch in loader:
         labels = batch.pop("labels").to(device)
         batch = {k: v.to(device) for k, v in batch.items()}
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
             logits = model(**batch)
-        logits = logits.float()
-        total_loss += loss_fn(logits, labels).item() * len(labels)
-        n += len(labels)
-        preds.append(logits.argmax(dim=1).cpu().numpy())
-        y_true.append(labels.cpu().numpy())
-    preds, y_true = np.concatenate(preds), np.concatenate(y_true)
-    return total_loss / max(n, 1), validation_metrics(preds, y_true, eval_ndcg)
+        # Kept on `device`: CrossEntropyLoss carries its class-weight tensor
+        # there, and a cpu/cuda mix would fail inside the loss rather than here.
+        all_logits.append(logits.float())
+        y_true.append(labels)
+    if not all_logits:
+        return 0.0, validation_metrics(np.array([]), np.array([]), eval_ndcg)
+    all_logits = torch.cat(all_logits)
+    y_true_t = torch.cat(y_true)
+    loss = loss_fn(all_logits, y_true_t).item()
+    preds = all_logits.argmax(dim=1).cpu().numpy()
+    return loss, validation_metrics(preds, y_true_t.cpu().numpy(), eval_ndcg)
 
 
 @torch.no_grad()
@@ -303,7 +386,7 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
           max_length=32, eval_every=500, warmup_ratio=0.06,
           class_weight=True, trainable_layers=None, out_path=None, seed=42,
           select_on="loss", threshold_criterion="none",
-          head_kind="mlp", n_centers=64, reinit_top=False,
+          head_kind="mlp", n_centers=64, reinit_top=False, loss_kind="ce",
           verbose=True):
     """
     Fits the whole network, saves a torch checkpoint, and writes the
@@ -326,6 +409,9 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     :param head_kind: "mlp" or "rbf" -- see DistilBertRouter. Stored in the
         checkpoint, so FineTunedRouter rebuilds the right shape.
     :param n_centers: radial units, for head_kind="rbf".
+    :param loss_kind: "ce" or "soft-f1" -- see LOSSES. "soft-f1" requires
+        class_weight=False (both correct the same class skew) and adds
+        "_softf1" to the default checkpoint name.
     :param reinit_top: re-initialise the trainable top blocks instead of
         starting them from the pretrained weights -- see
         DistilBertRouter.freeze_encoder_below. Requires trainable_layers > 0,
@@ -358,6 +444,17 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     """
     if select_on not in SELECT_ON:
         raise ValueError(f"select_on must be one of {SELECT_ON}, got {select_on!r}")
+    if loss_kind not in LOSSES:
+        raise ValueError(f"loss_kind must be one of {LOSSES}, got {loss_kind!r}")
+    if loss_kind == "soft-f1" and class_weight:
+        # Refused rather than resolved silently: dropping the weights would
+        # make --no-class-weight a no-op that nothing in the output mentions,
+        # and keeping them would double-correct the skew. Either way the run
+        # would not be the configuration its command line describes.
+        raise ValueError(
+            "loss 'soft-f1' already treats the two classes symmetrically, so "
+            "balanced class weights correct the same skew a second time. Pass "
+            "--no-class-weight with --loss soft-f1")
     torch.manual_seed(seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -404,7 +501,12 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
         weight = torch.tensor(counts.sum() / (2 * np.maximum(counts, 1)),
                               dtype=torch.float32, device=device)
         print(f"class weights: bm25={weight[0]:.3f} semantic={weight[1]:.3f}")
-    loss_fn = torch.nn.CrossEntropyLoss(weight=weight)
+    if loss_kind == "soft-f1":
+        loss_fn = SoftMacroF1Loss()
+        print(f"loss: soft macro F1 over batches of {batch_size} "
+              f"(a batch statistic -- see SoftMacroF1Loss)")
+    else:
+        loss_fn = torch.nn.CrossEntropyLoss(weight=weight)
 
     # Two learning rates: the pretrained encoder needs small steps not to
     # wash out its pretraining, the randomly-initialised head needs large
@@ -437,6 +539,7 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     # they land on the same file and the comparison quietly becomes a run
     # against itself.
     suffix = ("" if head_kind == "mlp" else f"_{head_kind}") + \
+             ("" if loss_kind == "ce" else "_softf1") + \
              ("" if select_on == "loss" else f"_{select_on}") + \
              ("_reinit" if reinit_top else "")
     out_path = Path(out_path
@@ -540,7 +643,11 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
                 "threshold": float(threshold),
                 # Read back with .get, like "threshold": a checkpoint written
                 # before the rbf head existed is an mlp one and carries neither.
-                "head_kind": head_kind, "n_centers": n_centers}, out_path)
+                "head_kind": head_kind, "n_centers": n_centers,
+                # Recorded, not read back: inference does not depend on it,
+                # but a checkpoint that cannot say what it was trained on is
+                # one more thing to reconstruct from a file name later.
+                "loss_kind": loss_kind}, out_path)
     print(f"checkpoint saved to {out_path}")
 
     # with_name rather than with_suffix: the checkpoint stem may itself
@@ -680,6 +787,14 @@ def main():
                              "look identical")
     parser.add_argument("--no-class-weight", action="store_true",
                         help="disable the balanced class weights")
+    parser.add_argument("--loss", default="ce", choices=LOSSES,
+                        help="training objective: 'ce' softmax cross-entropy, "
+                             "'soft-f1' one minus a differentiable MACRO F1, so "
+                             "the run trains on the same quantity --select-on f1 "
+                             "and --tune-threshold f1 are judged by. soft-f1 is a "
+                             "batch statistic, so raise --batch-size with it and "
+                             "do not compare two runs trained at different ones; "
+                             "it also requires --no-class-weight")
     parser.add_argument("--select-on", default="loss", choices=SELECT_ON,
                         help="which checkpoint to keep: 'loss' the lowest validation "
                              "cross-entropy, 'ndcg' the highest mean nDCG@10 of the "
@@ -729,7 +844,7 @@ def main():
           trainable_layers=args.trainable_layers, out_path=args.out,
           select_on=args.select_on, threshold_criterion=args.tune_threshold,
           head_kind=args.head, n_centers=args.rbf_centers,
-          reinit_top=args.reinit_top_layers,
+          reinit_top=args.reinit_top_layers, loss_kind=args.loss,
           seed=args.seed)
 
 

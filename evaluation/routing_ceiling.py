@@ -55,7 +55,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
+from scipy.stats import kendalltau, norm, pearsonr, spearmanr
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -80,6 +80,63 @@ def gap_profile(gap):
         "skew": float(gap.skew()),
         "oracle": float(win.sum() / n) if n else 0.0,
     }
+
+
+def system_profile(df):
+    """
+    What the gap is made OF: the two per-query nDCG columns and how
+    together they move.
+
+    The correlation between them is the quantity that governs everything
+    downstream, and it is worth seeing before the gap itself. Writing
+    d = x_bm25 - x_semantic,
+
+        var(d) = s1^2 + s2^2 - 2 r s1 s2
+
+    so the more alike the two systems rank a query, the smaller the spread
+    of the target the router is asked to predict -- while each system's own
+    measurement error stays where it is. That is the structural reason the
+    per-query gap is harder to measure than either per-query nDCG, and why
+    its split-half reliability is so much lower than theirs: the shared,
+    reliably-measured part of "this query is easy" cancels in the
+    subtraction and the errors do not.
+
+    `sd_if_independent` is the same subtraction with r forced to 0. The
+    ratio of the two says how much of the target's spread the correlation
+    removed.
+    """
+    x, y = df["ndcg_bm25"].to_numpy(), df["ndcg_semantic"].to_numpy()
+    s1, s2 = float(x.std(ddof=1)), float(y.std(ddof=1))
+    out = {
+        "mean_bm25": float(x.mean()), "sd_bm25": s1,
+        "mean_semantic": float(y.mean()), "sd_semantic": s2,
+        "zero_bm25": int((x == 0).sum()), "zero_semantic": int((y == 0).sum()),
+        # Pearson is the one the variance identity above uses. Spearman and
+        # Kendall are there because nDCG is bounded, skewed and piles up at
+        # 0, so a single linear coefficient is not to be read alone.
+        "pearson": float(pearsonr(x, y).statistic),
+        "spearman": float(spearmanr(x, y).statistic),
+        "kendall": float(kendalltau(x, y).statistic),
+        "sd_gap": float((x - y).std(ddof=1)),
+        "sd_if_independent": float(np.hypot(s1, s2)),
+    }
+    return out
+
+
+def label_distribution(df):
+    """Counts and shares of the routing labels, or None if unlabelled.
+
+    Reported because every classification figure in the thesis is read
+    against this prior: accuracy, the 0.5 of argmax, and the balanced class
+    weights all mean something different at 50/50 than at 58/42. Note this
+    is the distribution AFTER label_generator dropped the near-ties inside
+    the epsilon band, so it is the prior of the training task, not of the
+    collection.
+    """
+    if "label" not in df.columns:
+        return None
+    counts = df["label"].value_counts()
+    return pd.DataFrame({"n": counts, "share": counts / len(df)})
 
 
 def break_even_precision(p):
@@ -258,7 +315,30 @@ def main():
     p["_gap"] = gap
     be = break_even_precision(p)
 
+    sp = system_profile(df)
     print("=" * 74)
+    print(f"I DUE SISTEMI  ({args.labels}, n={p['n']})")
+    print("=" * 74)
+    print(f"  bm25      media {sp['mean_bm25']:.4f}  sd {sp['sd_bm25']:.4f}  "
+          f"query a zero {sp['zero_bm25']}")
+    print(f"  semantic  media {sp['mean_semantic']:.4f}  sd {sp['sd_semantic']:.4f}  "
+          f"query a zero {sp['zero_semantic']}")
+    print(f"\n  correlazione fra i due nDCG@10 per query:")
+    print(f"     Pearson {sp['pearson']:+.3f}   Spearman {sp['spearman']:+.3f}   "
+          f"Kendall {sp['kendall']:+.3f}")
+    print(f"  sd del gap {sp['sd_gap']:.4f}, contro {sp['sd_if_independent']:.4f} "
+          f"se i due sistemi fossero scorrelati "
+          f"({1 - sp['sd_gap'] / sp['sd_if_independent']:.0%} in meno)")
+
+    labels = label_distribution(df)
+    if labels is not None:
+        print(f"\n  distribuzione delle label (dopo il filtro epsilon):")
+        for name, row in labels.iterrows():
+            print(f"     {str(name):<10} {int(row['n']):5}  {row['share']:6.1%}")
+    else:
+        print("\n  nessuna colonna 'label' in questo parquet")
+
+    print("\n" + "=" * 74)
     print(f"GAP PROFILE  ({args.labels}, n={p['n']})")
     print("=" * 74)
     print(f"  vince bm25 : {p['n_win']:4}  margine medio {p['mean_win']:.4f}  "
