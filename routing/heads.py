@@ -522,10 +522,15 @@ class TorchMLPHead:
                 train=(y_train, self.predict_proba(X_train)[:, 1]),
                 val=(y_val, self.predict_proba(X_val)[:, 1]),
                 path=self.plot_path,
-                title=f"MLP head  loss={self.loss} hidden={self.hidden_dim} "
-                      f"bs={self.batch_size} lr={self.lr} "
-                      f"dropout={self.dropout} select_on={self.select_on}")
+                title=self._plot_title())
         return self
+
+    def _plot_title(self):
+        """Overridden by the subclasses, so a figure never describes a head
+        of a different shape than the one that produced it."""
+        return (f"MLP head  loss={self.loss} hidden={self.hidden_dim} "
+                f"bs={self.batch_size} lr={self.lr} "
+                f"dropout={self.dropout} select_on={self.select_on}")
 
     def predict_proba(self, X):
         """(n, 2), the shape sklearn's classifiers return."""
@@ -554,8 +559,96 @@ class TorchMLPHead:
     def __setstate__(self, state):
         arch = state.pop("_arch", None)
         weights = state.pop("model_", None)
+        # Before _build(): a subclass's _build reads its own hyper-parameters
+        # off self (n_centers, for the RBF head), and they arrive here.
         self.__dict__.update(state)
         self.model_ = None
         if arch is not None and weights is not None:
             self.model_ = self._build(*arch)
             self.model_.load_state_dict(weights)
+
+
+class RBFLayer(torch.nn.Module):
+    """
+    Radial basis units on the unit sphere: one activation per learned centre,
+    exp(-gamma * ||x_hat - c_hat||^2), highest for the queries nearest that
+    centre.
+
+    Ported from neural_routing_reg.RBFHead, which built it for the gap
+    regressor. Same construction, same gamma initialisation; only the
+    consumer differs, so the two routers' "rbf" means the same thing.
+
+    Both x and the centres are L2-normalised first. Without that, gamma has
+    to absorb the embedding's scale and its initial value means nothing;
+    on the sphere the squared distance is bounded in [0, 4] and a gamma
+    chosen once is meaningful for any encoder.
+
+    gamma is learned per centre (as its log, so it stays positive) because
+    the right width is not knowable in advance and certainly not uniform.
+    Its INITIAL value is not arbitrary though. Even on the sphere the
+    squared distances concentrate: in a few hundred dimensions they sit in
+    roughly [1.7, 2.3] rather than spanning [0, 4]. The spread of
+    exp(-g*d2) across queries goes like g*exp(-g*E[d2])*sd(d2), and E[d2]
+    is about 2, so it peaks at g = 0.5. Starting at g = 1 already halves
+    the differentiation between queries; by g = 4 every unit fires
+    identically and the head is a constant.
+
+    in_features is stored because TorchMLPHead.__getstate__ reads it off the
+    first module to record the architecture for pickling.
+    """
+
+    INIT_LOG_GAMMA = -0.693      # log(0.5)
+
+    def __init__(self, in_features, n_centers=64, dropout=0.1):
+        super().__init__()
+        self.in_features = in_features
+        self.centers = torch.nn.Parameter(torch.randn(n_centers, in_features))
+        self.log_gamma = torch.nn.Parameter(
+            torch.full((n_centers,), self.INIT_LOG_GAMMA))
+        self.dropout = torch.nn.Dropout(dropout)
+
+    def forward(self, x):
+        x = torch.nn.functional.normalize(x, dim=-1)
+        c = torch.nn.functional.normalize(self.centers, dim=-1)
+        d2 = (2.0 - 2.0 * (x @ c.t())).clamp_min(0.0)
+        return self.dropout(torch.exp(-self.log_gamma.exp() * d2))
+
+
+class TorchRBFHead(TorchMLPHead):
+    """
+    The same head as TorchMLPHead with its hidden layer replaced by
+    RBFLayer: localised units around learned prototypes instead of
+    hyperplanes.
+
+    Everything else is inherited unchanged -- the training loop, both
+    losses, every select_on criterion, predict_proba, the diagnostics figure
+    and the joblib round-trip -- so a run with --head rbf differs from one
+    with --head mlp in the shape of the head and in nothing else, which is
+    what makes the comparison mean something.
+
+    Why here rather than in the fine-tuned router: an RBF's advantage is an
+    inductive bias for decision regions that are local rather than
+    half-spaces, and that only pays when the representation is FIXED. With
+    the encoder unfrozen the encoder reshapes the space to suit whatever
+    head sits on it, and the two converge. The frozen probe is also cheap
+    enough to run over many seeds, which at this effect size is the only way
+    to tell a real difference from a lucky initialisation.
+    """
+
+    def __init__(self, n_centers=64, **kwargs):
+        super().__init__(**kwargs)
+        # hidden_dim is inherited and unused: the width of this head is
+        # n_centers. Left in place rather than removed so the constructor
+        # still accepts the same kwargs dict the CLI builds for either head.
+        self.n_centers = n_centers
+
+    def _build(self, in_dim, out_dim):
+        return torch.nn.Sequential(
+            RBFLayer(in_dim, self.n_centers, self.dropout),
+            torch.nn.Linear(self.n_centers, out_dim),
+        )
+
+    def _plot_title(self):
+        return (f"RBF head  loss={self.loss} centres={self.n_centers} "
+                f"bs={self.batch_size} lr={self.lr} "
+                f"dropout={self.dropout} select_on={self.select_on}")
