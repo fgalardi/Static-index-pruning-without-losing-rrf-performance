@@ -14,7 +14,8 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.feature_groups import ID2LABEL, encode_labels
 # Defined in its own module so pickle records it as routing.heads.TorchMLPHead
 # instead of __main__.TorchMLPHead, which only this script could reload.
-from routing.heads import LOSSES, SELECT_ON, TorchMLPHead, macro_f1
+from routing.heads import (LOSSES, SELECT_ON, TorchMLPHead, TorchRBFHead,
+                           macro_f1)
 
 # encoder -> (path, query prefix, whether to L2-normalise)
 #
@@ -35,7 +36,16 @@ EMBEDDERS = {
     "distilbert": ("./distilbert-router-base", "", False),
 }
 
-HEADS = ("logreg", "mlp")
+# "logreg" is the linear probe, "mlp" one hidden ReLU layer, "rbf" the same
+# head with localised units around learned prototypes instead (see
+# heads.TorchRBFHead). The head kind is already part of the artifact name, so
+# the three never overwrite each other.
+HEADS = ("logreg", "mlp", "rbf")
+
+# Head kinds trained by this file's own torch loop, i.e. everything except
+# the scikit-learn linear probe. These take the head hyper-parameters and
+# the --loss / --select-on flags; logreg has none of them.
+TORCH_HEADS = ("mlp", "rbf")
 
 # Generated artifacts live under a single directory so one .gitignore line
 # ("artifacts/") covers all of them. Relative to the project root, like the
@@ -229,6 +239,8 @@ class NeuralRouter:
     def _new_head(self):
         if self.head_kind == "logreg":
             return LogisticRegression(max_iter=1000)
+        if self.head_kind == "rbf":
+            return TorchRBFHead(**self.head_params)
         return TorchMLPHead(**self.head_params)
 
     def train(self, train_df, cache_path=None, eval_df=None,
@@ -380,7 +392,12 @@ def main():
     parser.add_argument("--encoder", default="minilm", choices=list(EMBEDDERS),
                         help="frozen sentence embedder (default: minilm)")
     parser.add_argument("--head", default="logreg", choices=HEADS,
-                        help="classification head on top of the embeddings")
+                        help="classification head on top of the embeddings: "
+                             "'logreg' a linear probe, 'mlp' one hidden ReLU layer, "
+                             "'rbf' the same but with radial units around learned "
+                             "prototypes -- local decision regions instead of "
+                             "half-spaces, which is a bias that only pays with a "
+                             "FROZEN encoder like this one")
     # With --loss bce an exact tie is a full-weight example whose label is
     # a tie-breaking convention, so this router wants labels generated WITH
     # an epsilon filter. With --loss weighted the ties carry weight zero and
@@ -427,7 +444,11 @@ def main():
                         help="examples per gradient step. On a small training set the "
                              "default leaves only a handful of updates per epoch")
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--hidden-dim", type=int, default=256)
+    parser.add_argument("--hidden-dim", type=int, default=256,
+                        help="width of the hidden layer; ignored by --head rbf, "
+                             "whose width is --rbf-centers")
+    parser.add_argument("--rbf-centers", type=int, default=64,
+                        help="number of radial units; ignored by --head mlp")
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--patience", type=int, default=5)
     parser.add_argument("--val-fraction", type=float, default=0.1,
@@ -448,16 +469,18 @@ def main():
     if eval_df is not None:
         print(f"early stopping on {len(eval_df)} queries from {args.dev}")
 
-    if args.head != "mlp" and args.loss != "bce":
-        parser.error("--loss only applies to --head mlp; the linear probe is "
-                     "fitted by scikit-learn and has no weighting hook here")
+    if args.head not in TORCH_HEADS and args.loss != "bce":
+        parser.error(f"--loss only applies to {' / '.join(TORCH_HEADS)}; the linear "
+                     "probe is fitted by scikit-learn and has no weighting hook here")
 
     head_params = dict(epochs=args.epochs, batch_size=args.head_batch_size, lr=args.lr,
                        hidden_dim=args.hidden_dim, dropout=args.dropout,
                        patience=args.patience, val_fraction=args.val_fraction,
                        select_on=args.select_on, loss=args.loss)
+    if args.head == "rbf":
+        head_params["n_centers"] = args.rbf_centers
     router = NeuralRouter(encoder=args.encoder, head=args.head,
-                          head_params=head_params if args.head == "mlp" else None)
+                          head_params=head_params if args.head in TORCH_HEADS else None)
     # Same suffix as the artifact, so the figure and the model that produced
     # it always travel together.
     plot_path = None if args.no_plot else (
