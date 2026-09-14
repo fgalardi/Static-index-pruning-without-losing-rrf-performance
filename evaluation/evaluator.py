@@ -166,13 +166,17 @@ class evaluator:
             all of them -- which includes prompt_router, i.e. loading a 32B
             model, so pass an explicit subset when that isn't wanted.
         :param save_dir: directory where PyTerrier writes one TREC-format run
-            file per system (named after `names`). save_mode="reuse" means an
-            already-present run is loaded from disk instead of re-running
-            retrieval -- a big time saver for the bi-encoder.
-            WARNING: "reuse" doesn't know that a system changed. After
-            retraining a router or changing NUM_RESULTS, delete the stale run
-            files (or switch to save_mode="overwrite"), otherwise you'll be
-            silently evaluating the previous version.
+            file per system (named after `names`). save_mode="overwrite"
+            means every system is re-run and its run file replaced.
+            It was "reuse" -- load an existing run from disk instead of
+            re-running retrieval -- which saved the bi-encoder's time but
+            does not know that a system changed: evaluating four DistilBERT
+            checkpoints in a row silently replayed the first one's rankings
+            for all four, so nDCG/MRR/MAP came out identical to the fourth
+            decimal while the confusion matrices (computed live, not from
+            the run files) moved. The wasted retrieval is worth not having
+            that failure mode, since it looks like a result rather than an
+            error.
             Pass save_dir=None to disable saving entirely.
         :param metrics_path: optional CSV path for the per-query metrics.
             Run files contain rankings, not metrics -- this is where the
@@ -198,7 +202,7 @@ class evaluator:
             names=names,
             perquery=True,
             save_dir=save_dir,
-            save_mode="reuse",
+            save_mode="overwrite",
             save_format="trec")
         # perquery=True returns long format (qid, name, measure, value), so
         # the metric names are values of the 'measure' column, not columns.
