@@ -68,6 +68,22 @@ SMOOTH_WINDOW = 3
 #                 driving the gradient.
 LOSSES = ("bce", "weighted")
 
+# Objectives for the REGRESSION head (TorchMLPRegressor), whose target is the
+# gap itself rather than its sign.
+#   "mse"   -- squared error. It penalises an error on a |gap| of 0.4 sixteen
+#              times as hard as one on 0.1. That is roughly the right shape
+#              for a decision whose regret IS |gap|, and exactly the wrong
+#              shape for a target whose largest values are also its noisiest:
+#              with the classes' nDCG correlated and about one judged
+#              document per query, the conditional mean the squared error
+#              converges to is shrunk hard towards mean(gap), which is
+#              negative here. Expect the predictions to sit in a narrow band
+#              on the semantic side of zero; that is the estimator behaving,
+#              not failing, and it is what the tuned threshold is for.
+#   "huber" -- quadratic below huber_delta, linear above. Same ordering of
+#              the predictions, with the large residuals kept from dominating.
+REG_LOSSES = ("mse", "huber")
+
 # Quantile at which |gap| is winsorised for the weighted loss. The per-query
 # gap carries a substantial amount of measurement noise (how many of a
 # query's relevant documents happen to be judged), and weighting by it
@@ -117,13 +133,19 @@ def _confusion_panel(ax, y_true, pred, title):
                     color="white" if (cm[i, j] - lo) / span > 0.55 else "black")
 
 
-def plot_diagnostics(history, train, val, path, title=""):
+def plot_diagnostics(history, train, val, path, title="", x_label="epoch",
+                     y_label="cross-entropy"):
     """
-    Training diagnostics in one figure: loss curves, ROC, precision-recall
-    and the two confusion matrices.
+    Training diagnostics in one figure, four panels and nothing else: the
+    loss curves, the ROC, and the two confusion matrices -- each on train
+    and on dev.
 
-    :param history: dict of per-epoch lists (epoch, train_loss, val_loss)
-        plus 'best_epoch'.
+    :param history: dict of lists (x, train_loss, val_loss) plus 'best_x'.
+        The x axis is epochs for the frozen router and optimiser steps for
+        the fine-tuned one; `x_label` names it. `y_label` names the loss on
+        the first panel -- the classifiers train a cross-entropy, the gap
+        regressor an MSE or a Huber, and an axis labelled for the wrong one
+        is a figure that lies in a thesis.
     :param train/val: (y_true, p_semantic) produced by the RESTORED best
         model, not by the last epoch -- otherwise the panels would describe
         a checkpoint that was thrown away.
@@ -142,19 +164,18 @@ def plot_diagnostics(history, train, val, path, title=""):
     # machine that is being used over ssh.
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from sklearn.metrics import (average_precision_score, precision_recall_curve,
-                                 roc_auc_score, roc_curve)
+    from sklearn.metrics import roc_auc_score, roc_curve
 
-    fig, ax = plt.subplots(2, 3, figsize=(16, 9))
-    splits = [("train", train, "tab:blue"), ("val", val, "tab:orange")]
+    fig, ax = plt.subplots(2, 2, figsize=(11, 9))
+    splits = [("train", train, "tab:blue"), ("dev", val, "tab:orange")]
 
-    ax[0, 0].plot(history["epoch"], history["train_loss"], label="train", color="tab:blue")
-    ax[0, 0].plot(history["epoch"], history["val_loss"], label="val", color="tab:orange")
-    if history.get("best_epoch"):
-        ax[0, 0].axvline(history["best_epoch"], ls="--", c="grey", lw=1,
-                         label=f"checkpoint (epoch {history['best_epoch']})")
-    ax[0, 0].set_xlabel("epoch")
-    ax[0, 0].set_ylabel("cross-entropy")
+    ax[0, 0].plot(history["x"], history["train_loss"], label="train", color="tab:blue")
+    ax[0, 0].plot(history["x"], history["val_loss"], label="dev", color="tab:orange")
+    if history.get("best_x"):
+        ax[0, 0].axvline(history["best_x"], ls="--", c="grey", lw=1,
+                         label=f"checkpoint ({x_label} {history['best_x']})")
+    ax[0, 0].set_xlabel(x_label)
+    ax[0, 0].set_ylabel(y_label)
     ax[0, 0].set_title("loss", fontsize=10)
     ax[0, 0].legend(fontsize=8)
 
@@ -170,38 +191,15 @@ def plot_diagnostics(history, train, val, path, title=""):
     ax[0, 1].set_title("ROC (positivo = semantic)", fontsize=10)
     ax[0, 1].legend(fontsize=8)
 
-    # Precision-recall for BM25 instead, i.e. class 0: diverting a query to
-    # BM25 is the action the router takes, and the baseline sends everything
-    # to the dense retriever anyway. Unlike ROC, PR is not symmetric, so the
-    # class picked here is the one worth reading.
-    for name, (y, p), color in splits:
-        y0, s0 = (np.asarray(y) == 0).astype(int), 1.0 - np.asarray(p)
-        prec, rec, _ = precision_recall_curve(y0, s0)
-        ax[0, 2].plot(rec, prec, color=color,
-                      label=f"{name} AP {average_precision_score(y0, s0):.3f}")
-        ax[0, 2].axhline(y0.mean(), ls=":", lw=1, color=color)
-    ax[0, 2].set_xlabel("recall bm25")
-    ax[0, 2].set_ylabel("precision bm25")
-    ax[0, 2].set_title("precision-recall (positivo = bm25)\n"
-                       "punteggiata = tasso base", fontsize=10)
-    ax[0, 2].legend(fontsize=8)
-
+    # The threshold here is the 0.5 of argmax, NOT whatever --tune-threshold
+    # later writes into the artifact: these panels describe the classifier as
+    # trained, and the tuned operating point is a separate decision reported
+    # by the evaluator.
     for axis, (name, (y, p), _) in zip((ax[1, 0], ax[1, 1]), splits):
         _confusion_panel(axis, y, (np.asarray(p) >= 0.5).astype(int), name)
 
-    ax[1, 2].axis("off")
-    lines = [title, ""] if title else []
-    for name, (y, p), _ in splits:
-        y, p = np.asarray(y), np.asarray(p)
-        y0, s0 = (y == 0).astype(int), 1.0 - p
-        lines += [f"{name}: n={len(y)}  bm25={y0.mean():.3f}",
-                  f"   accuracy {((p >= 0.5).astype(int) == y).mean():.3f}",
-                  f"   ROC AUC  {roc_auc_score(y, p):.3f}",
-                  f"   AP bm25  {average_precision_score(y0, s0):.3f}", ""]
-    lines.append(f"checkpoint: epoch {history.get('best_epoch', '?')}")
-    ax[1, 2].text(0, 1, "\n".join(lines), va="top", ha="left", fontsize=10,
-                  family="monospace", transform=ax[1, 2].transAxes)
-
+    if title:
+        fig.suptitle(title, fontsize=10, family="monospace")
     fig.tight_layout()
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=130)
@@ -454,7 +452,9 @@ class TorchMLPHead:
         # One "higher is better" score whichever criterion is in use, so the
         # early-stopping bookkeeping has a single form.
         best_score, best_state, bad_epochs = -float("inf"), None, 0
-        history = {"epoch": [], "train_loss": [], "val_loss": [], "best_epoch": None}
+        # "x" rather than "epoch": plot_diagnostics is shared with the
+        # fine-tuned router, whose curve is indexed by optimiser step.
+        history = {"x": [], "train_loss": [], "val_loss": [], "best_x": None}
         order_t = torch.arange(len(Xt), device=device)
         for epoch in range(self.epochs):
             self.model_.train()
@@ -480,7 +480,7 @@ class TorchMLPHead:
             stats = validation_metrics(pred, y_val, eval_ndcg)
             if select_key is not None:
                 seen.append(stats[select_key])
-            history["epoch"].append(epoch + 1)
+            history["x"].append(epoch + 1)
             history["train_loss"].append(train_loss)
             history["val_loss"].append(val_loss)
 
@@ -501,7 +501,7 @@ class TorchMLPHead:
                      else -val_loss)
             if score > best_score + 1e-4:
                 best_score, bad_epochs = score, 0
-                history["best_epoch"] = epoch + 1
+                history["best_x"] = epoch + 1
                 best_state = {k: v.detach().clone() for k, v in self.model_.state_dict().items()}
             else:
                 bad_epochs += 1
@@ -652,3 +652,216 @@ class TorchRBFHead(TorchMLPHead):
         return (f"RBF head  loss={self.loss} centres={self.n_centers} "
                 f"bs={self.batch_size} lr={self.lr} "
                 f"dropout={self.dropout} select_on={self.select_on}")
+
+
+class TorchMLPRegressor(TorchMLPHead):
+    """
+    The same frozen-embedding MLP as TorchMLPHead with a single linear output
+    and a regression objective: the target is the per-query
+    gap = ndcg_bm25 - ndcg_semantic, in nDCG units.
+
+    Why a regressor at all. The router's nDCG is
+
+        mean(ndcg_semantic) + mean( gap * 1[diverted to bm25] )
+
+    so the first term is a constant of the dataset and the only thing the
+    model controls is the second -- a sum over the DIVERTED queries alone.
+    The regret of a wrong decision is |gap|, and zero on a near-tie. A
+    classifier trained on the sign counts a query worth 0.001 the same as one
+    worth 0.4, which is the measured failure mode of the ones in this repo:
+    label accuracy above chance, no nDCG. Estimating the magnitude puts the
+    queries in the order that decision is worth, which is all a threshold
+    needs.
+
+    What this does NOT fix, and should not be expected to: once a threshold
+    is tuned, only the ORDERING of the predictions matters, so this is a
+    classifier with a tuned threshold in different clothes. The gain, if
+    there is one, comes from the ordering being learned under a cost-aware
+    objective -- the same thing heads.LOSSES' "weighted" buys for the
+    classifier, by a different route.
+
+    Everything outside the loop is inherited unchanged -- the joblib
+    round-trip, the diagnostics figure, the scikit-learn-shaped API the
+    evaluator and the ensemble routers call -- so this differs from the
+    classifier in the target and in nothing else.
+
+    predict_proba returns a fixed monotone squashing of the predicted gap and
+    is NOT a calibrated probability. It exists so every downstream path that
+    expects a classifier (route_batch, the threshold search, the sweeps)
+    keeps working unchanged: the squashing is strictly decreasing in the gap,
+    so a threshold on "P(semantic)" is in one-to-one correspondence with a
+    threshold on the gap and the search finds the same operating point. Use
+    predict_gap when the value itself matters.
+    """
+
+    def __init__(self, loss="mse", huber_delta=0.15, gap_scale=0.1, **kwargs):
+        """
+        :param gap_scale: width of the logistic that maps the predicted gap
+            onto the (0, 1) score predict_proba reports. It is a display and
+            plumbing constant only: any positive value gives the same
+            ordering and therefore the same tuned operating point.
+        """
+        if loss not in REG_LOSSES:
+            raise ValueError(f"loss must be one of {REG_LOSSES}, got {loss!r}")
+        # The parent validates its own LOSSES, so it is constructed with the
+        # default and the regression objective is set afterwards.
+        super().__init__(**kwargs)
+        self.loss = loss
+        self.huber_delta = huber_delta
+        self.gap_scale = gap_scale
+
+    def _build(self, in_dim, out_dim=1):
+        # out_dim is ignored -- a regressor emits one scalar. Keeping it in
+        # the signature is what lets __setstate__, which calls
+        # _build(in_features, out_features), stay inherited.
+        return torch.nn.Sequential(
+            torch.nn.Linear(in_dim, self.hidden_dim),
+            torch.nn.ReLU(),
+            torch.nn.Dropout(self.dropout),
+            torch.nn.Linear(self.hidden_dim, 1),
+        )
+
+    def fit(self, X, y, eval_set=None, eval_ndcg=None, train_ndcg=None):
+        """
+        :param y: encoded labels. NOT the target -- the target is the gap.
+            They are kept so the per-epoch line and the diagnostics report
+            the same classification summary the classifier reports.
+        :param train_ndcg: (ndcg_bm25, ndcg_semantic) per training query.
+            This is where the target comes from, so it is required.
+        :param eval_set: (X, y) of the split the loss is watched on, and
+            :param eval_ndcg: its two nDCG columns. Both required: there is
+            no internal val_fraction path here, because the point of the
+            protocol this head was written for is that the split which
+            selects the checkpoint is carved out of the TRAINING set and
+            passed in by name, leaving the dev set to the threshold alone.
+        """
+        if train_ndcg is None:
+            raise ValueError("the regression target is ndcg_bm25 - ndcg_semantic; "
+                             "pass train_ndcg=(ndcg_bm25, ndcg_semantic)")
+        if eval_set is None or eval_ndcg is None:
+            raise ValueError("pass eval_set and eval_ndcg: the loss is measured "
+                             "there and it is what decides which checkpoint is kept")
+
+        torch.manual_seed(self.random_state)
+        X = np.asarray(X, dtype=np.float32)
+        y = np.asarray(y).astype(np.int64)
+        self.classes_ = np.array([0, 1])
+
+        gap_tr = (np.asarray(train_ndcg[0], dtype=np.float64)
+                  - np.asarray(train_ndcg[1], dtype=np.float64)).astype(np.float32)
+        X_val = np.asarray(eval_set[0], dtype=np.float32)
+        y_val = np.asarray(eval_set[1]).astype(np.int64)
+        gap_va = (np.asarray(eval_ndcg[0], dtype=np.float64)
+                  - np.asarray(eval_ndcg[1], dtype=np.float64)).astype(np.float32)
+
+        device = self.device
+        Xt = torch.from_numpy(X).to(device)
+        gt = torch.from_numpy(gap_tr).to(device)
+        Xv = torch.from_numpy(X_val).to(device)
+        gv = torch.from_numpy(gap_va).to(device)
+
+        self.model_ = self._build(X.shape[1]).to(device)
+        optimizer = torch.optim.Adam(self.model_.parameters(), lr=self.lr)
+        loss_fn = (torch.nn.MSELoss() if self.loss == "mse"
+                   else torch.nn.HuberLoss(delta=self.huber_delta))
+
+        select_key = self.select_on if self.select_on != "loss" else None
+        seen = []
+        best_score, best_state, bad_epochs = -float("inf"), None, 0
+        history = {"x": [], "train_loss": [], "val_loss": [], "best_x": None}
+        order_t = torch.arange(len(Xt), device=device)
+
+        for epoch in range(self.epochs):
+            self.model_.train()
+            perm = order_t[torch.randperm(len(order_t), device=device)]
+            for start in range(0, len(perm), self.batch_size):
+                idx = perm[start:start + self.batch_size]
+                optimizer.zero_grad()
+                loss = loss_fn(self.model_(Xt[idx]).squeeze(-1), gt[idx])
+                loss.backward()
+                optimizer.step()
+
+            self.model_.eval()
+            with torch.no_grad():
+                pred_va = self.model_(Xv).squeeze(-1)
+                val_loss = loss_fn(pred_va, gv).item()
+                # Re-measured with dropout off, for the same reason the
+                # classifier re-measures it: the running average of the
+                # minibatch losses is not comparable to the validation one.
+                train_loss = loss_fn(self.model_(Xt).squeeze(-1), gt).item()
+                pred_va = pred_va.cpu().numpy()
+
+            # Reported at gap > 0: the theoretical optimum for an unbiased
+            # estimator, and the operating point BEFORE any tuning. The
+            # threshold that ships is chosen afterwards, on a different
+            # split, and is not this one.
+            stats = validation_metrics(np.where(pred_va > 0, 0, 1), y_val, eval_ndcg)
+            if select_key is not None:
+                seen.append(stats[select_key])
+            history["x"].append(epoch + 1)
+            history["train_loss"].append(train_loss)
+            history["val_loss"].append(val_loss)
+
+            if self.verbose:
+                print(f"  epoch {epoch + 1:3d}  train_{self.loss} {train_loss:.5f}  "
+                      f"eval_{self.loss} {val_loss:.5f}  "
+                      f"MAE {np.abs(pred_va - gap_va).mean():.4f}  "
+                      f"pred in [{pred_va.min():+.3f}, {pred_va.max():+.3f}]  "
+                      f"routed {stats['routed']:>4}  "
+                      f"f1 {stats['f1']:.3f}  ndcg {stats['ndcg']:.4f}", flush=True)
+
+            score = (float(np.mean(seen[-SMOOTH_WINDOW:])) if select_key
+                     else -val_loss)
+            if score > best_score + 1e-6:
+                best_score, bad_epochs = score, 0
+                history["best_x"] = epoch + 1
+                best_state = {k: v.detach().clone()
+                              for k, v in self.model_.state_dict().items()}
+            else:
+                bad_epochs += 1
+                if bad_epochs >= self.patience:
+                    if self.verbose:
+                        print(f"  early stop at epoch {epoch + 1}", flush=True)
+                    break
+
+        if best_state is not None:
+            self.model_.load_state_dict(best_state)
+        self.history_ = history
+
+        if self.plot_path:
+            # The squashed score, so the shared 2x2 figure reads exactly as it
+            # does for the classifier: a ROC on a score whose high end is
+            # bm25, and a confusion matrix at the 0.5 that corresponds to a
+            # predicted gap of zero.
+            plot_diagnostics(
+                history,
+                train=(y, self.predict_proba(X)[:, 1]),
+                val=(y_val, self.predict_proba(X_val)[:, 1]),
+                path=self.plot_path, title=self._plot_title(),
+                y_label="MSE" if self.loss == "mse" else "Huber")
+        return self
+
+    def _plot_title(self):
+        return (f"MLP regressor  loss={self.loss} hidden={self.hidden_dim} "
+                f"bs={self.batch_size} lr={self.lr} "
+                f"dropout={self.dropout} select_on={self.select_on}")
+
+    def predict_gap(self, X):
+        """The predicted ndcg_bm25 - ndcg_semantic, in nDCG units. This is the
+        model's actual output; everything else here is derived from it."""
+        X = np.asarray(X, dtype=np.float32)
+        device = self.device
+        self.model_.to(device).eval()
+        out = []
+        with torch.no_grad():
+            for start in range(0, len(X), 8192):
+                batch = torch.from_numpy(X[start:start + 8192]).to(device)
+                out.append(self.model_(batch).squeeze(-1).cpu().numpy())
+        return np.concatenate(out)
+
+    def predict_proba(self, X):
+        """(n, 2) shaped like a classifier's, column 1 strictly decreasing in
+        the predicted gap. Not a probability -- see the class docstring."""
+        gap = self.predict_gap(X)
+        p_bm25 = 1.0 / (1.0 + np.exp(-gap / self.gap_scale))
+        return np.column_stack([p_bm25, 1.0 - p_bm25])
