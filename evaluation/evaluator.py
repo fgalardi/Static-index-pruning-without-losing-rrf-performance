@@ -9,7 +9,7 @@ import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from routing.feature_router import MODEL_TYPES, FeatureRouter
-from routing.heads import LOSSES, SELECT_ON
+from routing.heads import LOSSES, REG_LOSSES, SELECT_ON
 from routing.neural_routing import EMBEDDERS, HEADS, NeuralRouter
 from routing.neural_routing_full import FineTunedRouter
 from routing.neural_routing_reg import GapRouter
@@ -469,10 +469,13 @@ def main():
                              "artifact name carries the selection criterion too, so "
                              "a head kept on macro F1 and one kept on the loss are "
                              "two different files")
-    parser.add_argument("--neural-loss", default="bce", choices=LOSSES,
-                        help="which trained variant of the mlp head to load: the "
+    parser.add_argument("--neural-loss", default="bce", choices=LOSSES + REG_LOSSES,
+                        help="which trained variant of the head to load: the "
                              "artifact name carries the loss, so 'weighted' and "
-                             "'bce' are two different files")
+                             "'bce' are two different files. The regression "
+                             "objectives 'mse' / 'huber' go with --neural-head "
+                             "mlp-reg, whose threshold is read off the artifact "
+                             "like every other head's")
     parser.add_argument("--finetuned-checkpoint", default=None,
                         help="checkpoint for the end-to-end fine-tuned router "
                              "(default: artifacts/finetuned/router_distilbert_e2e.pt). "
