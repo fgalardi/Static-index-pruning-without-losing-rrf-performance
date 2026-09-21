@@ -60,7 +60,6 @@ Usage:
     python -m routing.nsga_routing --dev ... --shuffle-labels   # il controllo
 """
 import argparse
-import hashlib
 import math
 import os
 import sys
@@ -88,7 +87,11 @@ from routing.heads import macro_f1, router_ndcg
 # In heads.py, not here, so pickle records it under an importable path: see
 # its docstring for the __main__ trap this file walked into.
 from routing.heads import LogisticRoutingHead
-from routing.neural_routing import EMBEDDERS, stratified_folds
+# The cache helpers live in neural_routing.py because both routers read and
+# write the same files under artifacts/embeddings.
+from routing.neural_routing import (EMBEDDERS, _fingerprint,
+                                    _fingerprint_path, _stale_cache_reason,
+                                    stratified_folds)
 
 HEADS_DIR = Path("./artifacts/heads")
 FRONTS_DIR = Path("./artifacts/fronts")
@@ -313,33 +316,6 @@ class NsgaRouter:
         return pt.apply.generic(
             lambda df: df.assign(route=self.route_batch(df["query"].tolist()))
         )
-
-
-def _fingerprint(queries):
-    """SHA-1 of the query texts in order: changes if any query, or the order,
-    does."""
-    return hashlib.sha1("\n".join(queries).encode("utf-8")).hexdigest()
-
-
-def _fingerprint_path(cache_path):
-    return Path(str(cache_path) + ".sha1")
-
-
-def _stale_cache_reason(emb, queries, cache_path):
-    """
-    Why a cached array does not belong to these queries, or None if it does.
-
-    The row count is checked unconditionally. The fingerprint only when its
-    sidecar exists: routing/neural_routing.py writes the same cache path
-    without one, and a cache it produced for the right queries should still be
-    reused rather than re-encoded on principle.
-    """
-    if len(emb) != len(queries):
-        return f"{len(emb)} righe per {len(queries)} query"
-    fp = _fingerprint_path(cache_path)
-    if fp.exists() and fp.read_text(encoding="utf-8").strip() != _fingerprint(queries):
-        return "stesso numero di righe ma query diverse"
-    return None
 
 
 def selection_bias(n_evals, sd=0.0034):

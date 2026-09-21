@@ -532,10 +532,17 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
     # After the restore, never before: the threshold belongs to the weights
     # that get saved, and the last-step model is not the one being kept.
     threshold = DEFAULT_THRESHOLD
-    if threshold_criterion != "none":
+    if threshold_criterion == "ndcg" and eval_ndcg is None:
+        print("--tune-threshold ndcg needs ndcg_bm25 / ndcg_semantic in --dev; "
+              "keeping the 0.5 of argmax", flush=True)
+    elif threshold_criterion != "none":
         p_dev, y_dev_ordered = dev_probabilities(model, val_loader, device)
+        # eval_ndcg is in eval_df's row order and val_loader does not shuffle,
+        # so it lines up with p_dev row by row -- which is what lets the nDCG
+        # criterion run here too.
         threshold, tuned, base = tune_threshold(p_dev, y_dev_ordered,
-                                                threshold_criterion)
+                                                threshold_criterion,
+                                                ndcg=eval_ndcg)
         pred_dev = (p_dev >= threshold).astype(int)
         n_bm25 = int((pred_dev == 0).sum())
         print(f"threshold tuned on {len(y_dev_ordered)} dev queries "
@@ -543,11 +550,16 @@ def train(train_df, eval_df, model_path=MODEL_PATH, epochs=3, batch_size=64,
               f"{DEFAULT_THRESHOLD:.2f} -> {threshold:.4f}   "
               f"{threshold_criterion} {base:.4f} -> {tuned:.4f}   "
               f"({n_bm25}/{len(y_dev_ordered)} dev queries sent to bm25)", flush=True)
-        # The other criterion at the same point, so the cost of the one that
-        # was optimised is visible rather than inferred.
-        other = "accuracy" if threshold_criterion == "f1" else "f1"
-        print(f"  at that threshold: {other} "
-              f"{THRESHOLD_SCORERS[other](pred_dev, y_dev_ordered):.4f}", flush=True)
+        # The other criteria at the same point, so the cost of the one that
+        # was optimised is visible rather than inferred. Three arguments: the
+        # scorers share one signature, (pred, y_true, ndcg), since the nDCG
+        # criterion needs the per-query columns the others ignore.
+        for other in THRESHOLD_SCORERS:
+            if other == threshold_criterion or (other == "ndcg" and eval_ndcg is None):
+                continue
+            print(f"  at that threshold: {other} "
+                  f"{THRESHOLD_SCORERS[other](pred_dev, y_dev_ordered, eval_ndcg):.4f}",
+                  flush=True)
         if n_bm25 in (0, len(y_dev_ordered)):
             print("  WARNING: the tuned threshold is degenerate -- every dev query "
                   "goes to one system, so the router is not routing. Read this as "
@@ -740,7 +752,9 @@ def main():
                         help="how the decision threshold on P(semantic) is chosen on "
                              "--dev, instead of the 0.5 that argmax implies: 'f1' "
                              "maximises macro F1, 'accuracy' the fraction of correct "
-                             "decisions, 'none' keeps 0.5. Measured on the restored "
+                             "decisions, 'ndcg' the router's own mean nDCG@10 (needs "
+                             "the ndcg columns in --dev), 'youden' TPR - FPR, 'none' "
+                             "keeps 0.5. Measured on the restored "
                              "checkpoint and stored inside it, so the evaluator picks "
                              "it up with no flag of its own. Pairs best with "
                              "--no-class-weight: the balanced weights move the "

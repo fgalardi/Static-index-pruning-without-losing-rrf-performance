@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import itertools
 import json
 import math
@@ -156,7 +157,16 @@ GRIDS_DIR = Path("./artifacts/grids")
 # always-dense baseline and how many queries the tuned point actually
 # diverts: those two numbers are what separate an operating point from a
 # collapse onto the majority system.
-THRESHOLD_CRITERIA = ("none", "f1", "accuracy", "ndcg")
+#
+# "youden" is Youden's J = TPR - FPR, the point of the ROC curve furthest from
+# the diagonal. It is symmetric in the two classes -- it equals
+# recall(bm25) + recall(semantic) - 1, i.e. 2 * balanced accuracy - 1 -- so
+# it gives both classes the same weight whatever their prevalence. In spirit
+# that is the macro F1's choice, and it should behave like it: divert many
+# queries, far more than "accuracy" or "ndcg". It is the threshold usually
+# meant by "chosen on the ROC curve"; the AUC itself cannot choose a
+# threshold, being the area over ALL of them.
+THRESHOLD_CRITERIA = ("none", "f1", "accuracy", "ndcg", "youden")
 
 # The threshold of plain argmax, and the fallback whenever tuning is off or
 # impossible.
@@ -179,15 +189,38 @@ def accuracy(pred, y_true):
     return float((np.asarray(pred) == np.asarray(y_true)).mean())
 
 
-# criterion name -> (pred, y_true, ndcg) -> higher is better. All three are
-# computed on hard decisions, so all three are step functions of the
-# threshold and all three are searched the same way. The uniform signature is
-# what lets the search stay a single function: "ndcg" needs the two per-query
-# nDCG columns instead of the labels, and the other two ignore them.
+def youden_j(pred, y_true):
+    """
+    Youden's J = TPR - FPR = recall(class 0) + recall(class 1) - 1.
+
+    Written as the sum of the two per-class recalls because that form shows
+    what the usual one hides: it does not matter which class is called
+    "positive", J is the same. It ranges in [-1, 1]; both degenerate policies
+    (everything to one system) score exactly 0, and so does a coin.
+
+    A class absent from y_true contributes a recall of 0 -- the same
+    convention as heads.macro_f1, and never reached on a dev split of a few
+    hundred routing queries, where both classes always occur.
+    """
+    pred, y_true = np.asarray(pred), np.asarray(y_true)
+    recalls = []
+    for c in (0, 1):
+        n = int((y_true == c).sum())
+        recalls.append(float(((pred == c) & (y_true == c)).sum()) / n if n else 0.0)
+    return float(recalls[0] + recalls[1] - 1.0)
+
+
+# criterion name -> (pred, y_true, ndcg) -> higher is better. All of them are
+# computed on hard decisions, so all are step functions of the threshold and
+# all are searched the same way. The uniform signature is what lets the
+# search stay a single function: "ndcg" needs the two per-query nDCG columns
+# instead of the labels, and the others ignore them. Every caller -- this
+# file, neural_routing_full.py -- must pass all three arguments.
 THRESHOLD_SCORERS = {
     "f1": lambda pred, y_true, ndcg: macro_f1(pred, y_true),
     "accuracy": lambda pred, y_true, ndcg: accuracy(pred, y_true),
     "ndcg": lambda pred, y_true, ndcg: router_ndcg(pred, *ndcg),
+    "youden": lambda pred, y_true, ndcg: youden_j(pred, y_true),
 }
 
 
@@ -439,6 +472,35 @@ def stratified_split(labels, fraction, seed=42):
     return np.flatnonzero(keep), eval_idx
 
 
+def _fingerprint(queries):
+    """SHA-1 of the query texts in order: changes if any query, or the order,
+    does."""
+    return hashlib.sha1("\n".join(queries).encode("utf-8")).hexdigest()
+
+
+def _fingerprint_path(cache_path):
+    return Path(str(cache_path) + ".sha1")
+
+
+def _stale_cache_reason(emb, queries, cache_path):
+    """
+    Why a cached array does not belong to these queries, or None if it does.
+
+    The row count is checked unconditionally. The fingerprint only when its
+    sidecar exists: caches written before the fingerprint existed have none,
+    and one produced for the right queries should still be reused rather than
+    re-encoded on principle. Shared by every router that caches embeddings
+    under artifacts/embeddings (this file and routing/nsga_routing.py), since
+    they read and write the SAME files.
+    """
+    if len(emb) != len(queries):
+        return f"{len(emb)} righe per {len(queries)} query"
+    fp = _fingerprint_path(cache_path)
+    if fp.exists() and fp.read_text(encoding="utf-8").strip() != _fingerprint(queries):
+        return "stesso numero di righe ma query diverse"
+    return None
+
+
 class NeuralRouter:
     """
     Frozen sentence embedder + trainable classification head.
@@ -492,9 +554,29 @@ class NeuralRouter:
         return self._embedder
 
     def embed(self, queries, cache_path=None):
+        """
+        Encode the queries, reusing `cache_path` only if it provably holds
+        THESE queries.
+
+        The cache is keyed on the encoder and the training parquet's file
+        name, not on its contents, and that parquet gets regenerated in place
+        (epsilon filter on and off). A stale cache used to be returned as is:
+        with a different row count the run crashed later with a length
+        mismatch, with the same row count every query silently got another
+        one's embedding. Now the row count is always checked, the content
+        through the fingerprint next to the array, and a stale cache is
+        re-encoded and overwritten. Without cache_path -- which is how every
+        inference call arrives -- nothing changes.
+        """
+        queries = [str(q) for q in queries]
         if cache_path and os.path.exists(cache_path):
-            return np.load(cache_path)
-        texts = [self.prefix + str(q) for q in queries]
+            emb = np.load(cache_path)
+            stale = _stale_cache_reason(emb, queries, cache_path)
+            if stale is None:
+                return emb
+            print(f"cache degli embedding {cache_path} ignorata: {stale}; "
+                  f"ricodifico e la sovrascrivo")
+        texts = [self.prefix + q for q in queries]
         emb = self.embedder.encode(texts,
                                    batch_size=self.batch_size,
                                    normalize_embeddings=self.normalize,
@@ -502,6 +584,8 @@ class NeuralRouter:
         if cache_path:
             Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
             np.save(cache_path, emb)
+            _fingerprint_path(cache_path).write_text(_fingerprint(queries),
+                                                    encoding="utf-8")
         return emb
 
     def _needs_ndcg(self, head):
@@ -997,9 +1081,12 @@ def main():
                              "objective itself and also the noisiest of the three "
                              "criteria -- it is decided by the few dev queries that "
                              "cross the threshold, weighted by what crossing it was "
-                             "worth. The threshold is saved inside the head, so the "
-                             "evaluator picks it up with no flag of its own. "
-                             "Needs --dev")
+                             "worth. 'youden' maximises TPR - FPR, the ROC point "
+                             "furthest from the diagonal: both classes weighted "
+                             "equally whatever their prevalence, so expect it to "
+                             "divert as many queries as 'f1' does. The threshold is "
+                             "saved inside the head, so the evaluator picks it up "
+                             "with no flag of its own. Needs --dev")
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--head-batch-size", type=int, default=1024,
                         help="examples per gradient step. On a small training set the "
