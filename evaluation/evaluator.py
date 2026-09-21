@@ -447,6 +447,101 @@ def plot_test_diagnostics(y_true, p_semantic, matrix, path, title=""):
     print(f"\nwrote {path}")
 
 
+def loss_label(head):
+    """What the training loss of a head was, for the y axis."""
+    loss = getattr(head, "loss", None)
+    return {"mse": "MSE", "huber": "Huber", "weighted": "cross-entropy pesata",
+            "bce": "cross-entropy"}.get(loss, "loss")
+
+
+def checkpoint_step(history):
+    """The optimiser step at which the shipped weights were taken: the end of
+    the epoch in `best_x`. None if the history cannot place it."""
+    x, ends = list(history.get("x", [])), list(history.get("epoch_end_step", []))
+    best_x = history.get("best_x")
+    if best_x in x and len(ends) == len(x):
+        return ends[x.index(best_x)]
+    return None
+
+
+def summarize_history(history):
+    """
+    Text lines describing the per-step training loss of a head.
+
+    The loss at each optimiser step is the minibatch loss the gradient came
+    from: measured with dropout active, on a different minibatch every time,
+    while the weights move. It is therefore noisy step to step, and it is NOT
+    comparable to a validation loss measured on frozen weights -- it is what
+    the optimiser saw, which is what was asked for.
+    """
+    steps = np.asarray(history["step_loss"], dtype=float)
+    ends = list(history.get("epoch_end_step", []))
+    lines = [f"  {len(steps)} aggiornamenti dei pesi"
+             + (f" in {len(ends)} epoche ({ends[0]} per epoca)" if ends else "")]
+    # Means over whole epochs: a single minibatch is too noisy to quote.
+    if ends:
+        first = steps[:ends[0]].mean()
+        last = steps[ends[-2] if len(ends) > 1 else 0:ends[-1]].mean()
+        lines.append(f"  loss media sulla prima epoca {first:.5f}, sull'ultima {last:.5f}")
+    ck = checkpoint_step(history)
+    if ck is not None:
+        i = ends.index(ck)
+        lo = ends[i - 1] if i > 0 else 0
+        lines.append(f"  pesi spediti presi al passo {ck} (fine epoca {history['best_x']}), "
+                     f"loss di train media in quell'epoca {steps[lo:ck].mean():.5f}")
+    va = np.asarray(history.get("val_loss", []), dtype=float)
+    if len(va) and not np.all(np.isnan(va)):
+        x = list(history["x"])
+        j = x.index(history["best_x"]) if history.get("best_x") in x else len(x) - 1
+        lines.append(f"  loss di eval: al checkpoint {va[j]:.5f}, all'ultima epoca "
+                     f"{va[-1]:.5f} ({va[-1] - va[j]:+.5f} dopo il checkpoint)")
+    return lines
+
+
+def plot_loss_history(history, path, title="", y_label="loss"):
+    """
+    Two curves on one axis of optimiser steps: the training loss at every
+    weight update, and the eval loss measured at the end of each epoch --
+    each eval point is drawn at the step where its epoch ended, so the two
+    line up in time. The vertical line is the step whose weights were
+    shipped, i.e. the minimum of the eval curve.
+
+    The two are NOT measured the same way, and the legend says so: the train
+    loss is the minibatch loss with dropout on and weights moving, the eval
+    loss is the whole eval fold with dropout off and weights frozen. Their
+    trends are comparable; a gap between their levels is partly just that.
+
+    A separate figure from plot_test_diagnostics on purpose: that one shows
+    only the evaluation set, and this is training data.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    steps = np.asarray(history["step_loss"], dtype=float)
+    fig, ax = plt.subplots(figsize=(7.5, 4.8))
+    ax.plot(np.arange(1, len(steps) + 1), steps, color="tab:blue", lw=0.8,
+            alpha=0.7, label="train: loss del batch a ogni aggiornamento")
+    va = np.asarray(history.get("val_loss", []), dtype=float)
+    ends = list(history.get("epoch_end_step", []))
+    if len(va) == len(ends) and len(va) and not np.all(np.isnan(va)):
+        ax.plot(ends, va, color="tab:orange", lw=1.8, marker="o", markersize=2.5,
+                label="eval: loss a fine epoca (pesi fermi, senza dropout)")
+    ck = checkpoint_step(history)
+    if ck is not None:
+        ax.axvline(ck, ls="--", c="grey", lw=1,
+                   label=f"pesi spediti (passo {ck}, epoca {history['best_x']})")
+    ax.set_xlabel("aggiornamento dei pesi (passo dell'ottimizzatore)")
+    ax.set_ylabel(y_label)
+    ax.set_title(title, fontsize=10)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+    print(f"wrote {path}")
+
+
 def load_eval_sets(names):
     topics = pd.concat([pd.read_parquet(EVAL_SETS[n][0]) for n in names], ignore_index=True)
     qrels = pd.concat([EVAL_SETS[n][1]() for n in names], ignore_index=True)
@@ -560,11 +655,11 @@ def main():
         print(f"gap_router decision threshold: {gaprouter.threshold:+.4f}\n")
 
     # The joblib-backed routers get the same up-front existence check as the
-    # torch ones. Without it a missing artifact does NOT remove the system:
-    # the runs are saved with save_mode="reuse", so a run file left by an
-    # earlier evaluation is replayed and the system appears in the table with
-    # the numbers of a model that is no longer on disk. That is worse than a
-    # crash, because it looks like a result.
+    # torch ones. The runs are now saved with save_mode="overwrite", so a
+    # missing artifact can no longer be papered over by a run file replayed
+    # from an earlier evaluation -- but it would still surface as a crash
+    # halfway through, after the slow retrieval systems had run. Checking here
+    # turns that into a one-line skip.
     neuralrouter = NeuralRouter(encoder=args.neural_encoder, head=args.neural_head,
                                 head_params={"loss": args.neural_loss,
                                              "select_on": args.neural_select_on})
@@ -730,6 +825,44 @@ def main():
             except Exception as e:
                 # A failed plot must not lose the results printed above.
                 print(f"\ndiagnostics figure failed: {type(e).__name__}: {e}")
+
+    # ---- 6. training history of the reference -----------------------------
+    # The neural router's artifact carries the loss curve of the model that
+    # ships (history_ survives the pickle), so it can be shown here without
+    # retraining. Under --protocol cv that is the winning configuration's
+    # median-loss fold, and its "validazione" is that fold's eval part.
+    if args.reference == "neural_router" and "neural_router" in systems:
+        head = ev.neuralrouter.classifier()
+        history = getattr(head, "history_", None)
+        print("\n" + "=" * 70)
+        print(f"TRAINING HISTORY: neural_router ({Path(ev.neuralrouter.model_dir).name})")
+        if not history or not history.get("x"):
+            print("  questo artifact non contiene una storia della loss "
+                  "(la sonda logreg non ne ha)")
+        elif not history.get("step_loss"):
+            print("  questo artifact e' stato addestrato prima che la loss venisse "
+                  "registrata a ogni aggiornamento dei pesi: riaddestralo "
+                  "(--stage grid) per avere la curva")
+        else:
+            lines = summarize_history(history)
+            print(f"  loss: {loss_label(head)}")
+            print("\n".join(lines))
+            title = f"loss del modello valutato -- {Path(ev.neuralrouter.model_dir).name}"
+            # The cv run records which fold shipped; say so when it did.
+            best_json = (Path("./artifacts/grids")
+                         / f"{Path(ev.neuralrouter.model_dir).stem}_best.json")
+            if best_json.exists():
+                import json
+                rec = json.loads(best_json.read_text(encoding="utf-8"))
+                losses = ", ".join(f"{v:.5f}" for v in rec.get("fold_losses", []))
+                print(f"  selezione cv: fold {rec.get('fold')}, il mediano di [{losses}]")
+                title += f"\nfold {rec.get('fold')} (mediano di {len(rec.get('fold_losses', []))})"
+            if not args.no_diagnostics_plot:
+                try:
+                    plot_loss_history(history, f"./loss_{tag}_{args.reference}.png",
+                                      title=title, y_label=loss_label(head))
+                except Exception as e:
+                    print(f"loss figure failed: {type(e).__name__}: {e}")
 
     means.rename("value").reset_index().to_csv(f"./results_{tag}_summary.csv", index=False)
     print(f"\nwrote ./results_{tag}_summary.csv and ./results_{tag}_per_query.csv")

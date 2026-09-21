@@ -473,7 +473,13 @@ class TorchMLPHead:
         best_score, best_state, bad_epochs = -float("inf"), None, 0
         # "x" rather than "epoch": plot_diagnostics is shared with the
         # fine-tuned router, whose curve is indexed by optimiser step.
-        history = {"x": [], "train_loss": [], "val_loss": [], "best_x": None}
+        history = {"x": [], "train_loss": [], "val_loss": [], "best_x": None,
+                   # One entry per optimiser step: the minibatch loss the
+                   # gradient was computed from. "epoch_end_step" maps
+                   # epochs onto that axis (steps completed by the end of
+                   # each epoch), so a checkpoint chosen per epoch can be
+                   # placed on the per-step curve exactly.
+                   "step_loss": [], "epoch_end_step": []}
         order_t = torch.arange(len(Xt), device=device)
         for epoch in range(self.epochs):
             self.model_.train()
@@ -485,6 +491,7 @@ class TorchMLPHead:
                                None if wt is None else wt[idx])
                 loss.backward()
                 optimizer.step()
+                history["step_loss"].append(loss.item())
 
             self.model_.eval()
             with torch.no_grad():
@@ -505,6 +512,7 @@ class TorchMLPHead:
             history["x"].append(epoch + 1)
             history["train_loss"].append(train_loss)
             history["val_loss"].append(val_loss)
+            history["epoch_end_step"].append(len(history["step_loss"]))
 
             if self.verbose and stats is None:
                 print(f"  epoch {epoch + 1:3d}  train_loss {train_loss:.4f}  "
@@ -810,7 +818,13 @@ class TorchMLPRegressor(TorchMLPHead):
             select_key = None
         seen = []
         best_score, best_state, bad_epochs = -float("inf"), None, 0
-        history = {"x": [], "train_loss": [], "val_loss": [], "best_x": None}
+        history = {"x": [], "train_loss": [], "val_loss": [], "best_x": None,
+                   # One entry per optimiser step: the minibatch loss the
+                   # gradient was computed from. "epoch_end_step" maps
+                   # epochs onto that axis (steps completed by the end of
+                   # each epoch), so a checkpoint chosen per epoch can be
+                   # placed on the per-step curve exactly.
+                   "step_loss": [], "epoch_end_step": []}
         order_t = torch.arange(len(Xt), device=device)
 
         for epoch in range(self.epochs):
@@ -822,6 +836,7 @@ class TorchMLPRegressor(TorchMLPHead):
                 loss = loss_fn(self.model_(Xt[idx]).squeeze(-1), gt[idx])
                 loss.backward()
                 optimizer.step()
+                history["step_loss"].append(loss.item())
 
             self.model_.eval()
             with torch.no_grad():
@@ -846,6 +861,7 @@ class TorchMLPRegressor(TorchMLPHead):
             history["x"].append(epoch + 1)
             history["train_loss"].append(train_loss)
             history["val_loss"].append(val_loss)
+            history["epoch_end_step"].append(len(history["step_loss"]))
 
             if self.verbose and stats is None:
                 print(f"  epoch {epoch + 1:3d}  train_{self.loss} {train_loss:.5f}  "
