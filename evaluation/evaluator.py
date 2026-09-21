@@ -13,6 +13,7 @@ from routing.heads import LOSSES, REG_LOSSES, SELECT_ON
 from routing.neural_routing import EMBEDDERS, HEADS, NeuralRouter
 from routing.neural_routing_full import FineTunedRouter
 from routing.neural_routing_reg import GapRouter
+from routing.nsga_routing import NsgaRouter
 from routing.prompt_based_router import PromptBasedRouter
 from routing.oracle_router import OracleRouter
 from routing.confidence_router import ConfidenceRouter
@@ -46,7 +47,7 @@ RRF_K = 60
 class evaluator:
     def __init__(self, router=None, bm25=None, biencoder=None,
                  neuralrouter=None, featurerouter=None, promptrouter=None,
-                 finetunedrouter=None, gaprouter=None):
+                 finetunedrouter=None, gaprouter=None, nsgarouter=None):
         """
         :param bm25/biencoder: retrievers for the collection under
             evaluation. Default to the MS MARCO indexes; the zero-shot BEIR
@@ -69,6 +70,11 @@ class evaluator:
             class probability at 0.5. Its decision threshold travels in the
             checkpoint, so the system evaluated here is the one that was
             tuned, not an argmax.
+        :param nsgarouter: the linear router on frozen MiniLM whose weights
+            were searched by NSGA-II on macro F1 and nDCG@10 directly
+            (routing/nsga_routing.py). Its intercept is its threshold, set by
+            the search, so -- like the gap router -- what is evaluated here is
+            the operating point that was chosen, not an argmax.
         """
         self.biencoder = biencoder or BiEncoderRetriever()
         self.bm25 = bm25 or BM25Retriever()
@@ -82,6 +88,9 @@ class evaluator:
         # Same deal: constructing it is cheap, the checkpoint is read on
         # first use.
         self.gaprouter = gaprouter or GapRouter()
+
+        # Same again: the joblib artifact is read on first use.
+        self.nsgarouter = nsgarouter or NsgaRouter()
 
         self.featurerouter = featurerouter or FeatureRouter()
 
@@ -118,6 +127,10 @@ class evaluator:
         # the only thing under test.
         self.gaprouter_retriever = self.gaprouter.transformer() >> (
             self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
+        # And the same branches once more, so nsga_router differs from the
+        # three above only in how its weights were obtained.
+        self.nsgarouter_retriever = self.nsgarouter.transformer() >> (
+            self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
         self.featurerouter_retriever = self.featurerouter.transformer() >> (
             self.bm25.transformer(NUM_RESULTS) + self.biencoder.transformer(NUM_RESULTS))
         self.promptrouter_retriever = self.promptrouter.transformer() >> (
@@ -150,6 +163,7 @@ class evaluator:
             "neural_router": self.neuralrouter_retriever,
             "finetuned_router": self.finetunedrouter_retriever,
             "gap_router": self.gaprouter_retriever,
+            "nsga_router": self.nsgarouter_retriever,
             "feature_router": self.featurerouter_retriever,
             "prompt_router": self.promptrouter_retriever,
             "confidence_router": self.confidencerouter_retriever,
@@ -246,6 +260,8 @@ class evaluator:
             return [LABEL2ID[l] for l in self.finetunedrouter.route_batch(queries_df["query"].tolist())]
         if router == "gap":
             return [LABEL2ID[l] for l in self.gaprouter.route_batch(queries_df["query"].tolist())]
+        if router == "nsga":
+            return [LABEL2ID[l] for l in self.nsgarouter.route_batch(queries_df["query"].tolist())]
         if router == "prompt":
             # route_batch() always returns one of "semantic"/"bm25", so this
             # lookup can't KeyError.
@@ -277,6 +293,12 @@ class evaluator:
             return self.finetunedrouter.predict_proba(queries_df["query"].tolist())[:, 1]
         if router == "gap":
             return self.gaprouter.predict_proba(queries_df["query"].tolist())[:, 1]
+        if router == "nsga":
+            # Already 1-d P(semantic). A genuine logistic of the decision
+            # score, so ROC and PR read a meaningful ordering -- but NSGA-II
+            # optimised decisions, not a likelihood, so the values themselves
+            # are uncalibrated.
+            return np.asarray(self.nsgarouter.predict_proba(queries_df["query"].tolist()))
         if router == "feature":
             return np.asarray(self.featurerouter.proba_from_features(
                 self._router_features(queries_df)))
@@ -342,11 +364,12 @@ EVAL_SETS = {
 # retrievers plus two Clarity computations per query, the second loads an
 # LLM. Neither is wanted on every run.
 DEFAULT_SYSTEMS = ["bm25", "biencoder", "rrf", "random", "neural_router",
-                   "finetuned_router", "gap_router", "feature_router", "oracle"]
+                   "finetuned_router", "gap_router", "nsga_router",
+                   "feature_router", "oracle"]
 
 # router name in _predict_routes -> system name in the ranking table
 ROUTERS = {"neural": "neural_router", "finetuned": "finetuned_router",
-           "gap": "gap_router", "feature": "feature_router",
+           "gap": "gap_router", "nsga": "nsga_router", "feature": "feature_router",
            "confidence": "confidence_router", "prompt": "prompt_router"}
 
 
@@ -490,6 +513,16 @@ def main():
                              "checkpoint: divert to BM25 when the predicted "
                              "ndcg_bm25 - ndcg_semantic exceeds it. Tune it on a "
                              "split you do not report on, never on these topics")
+    parser.add_argument("--nsga-pca", type=int, default=16,
+                        help="which nsga_router artifact to load: the number of PCA "
+                             "components it was searched on (0 = raw embeddings). "
+                             "Part of the artifact name, like --neural-loss")
+    parser.add_argument("--nsga-select", default="ndcg", choices=("ndcg", "f1", "knee"),
+                        help="which point of the NSGA-II front the loaded artifact "
+                             "was taken from; also part of its name")
+    parser.add_argument("--nsga-artifact", default=None,
+                        help="explicit path to an nsga_router artifact, overriding "
+                             "the name built from the two flags above")
     parser.add_argument("--feature-model", default="xgboost", choices=MODEL_TYPES)
     args = parser.parse_args()
 
@@ -498,7 +531,7 @@ def main():
     print(f"{tag}: {len(topics)} topics, {len(qrels)} judgements\n")
 
     systems = list(DEFAULT_SYSTEMS)
-    routers = ["neural", "finetuned", "gap", "feature"]
+    routers = ["neural", "finetuned", "gap", "nsga", "feature"]
     if args.with_confidence_router:
         systems.append("confidence_router")
         routers.append("confidence")
@@ -540,11 +573,28 @@ def main():
         systems.remove("neural_router")
         routers.remove("neural")
 
+    nsgarouter = NsgaRouter(encoder=args.neural_encoder, model_dir=args.nsga_artifact,
+                            n_components=args.nsga_pca, select=args.nsga_select)
+    if not Path(nsgarouter.model_dir).exists():
+        print(f"skipping nsga_router: no artifact at {nsgarouter.model_dir}\n")
+        systems.remove("nsga_router")
+        routers.remove("nsga")
+
     featurerouter = FeatureRouter(args.feature_model)
     if not Path(featurerouter.model_path).exists():
         print(f"skipping feature_router: no artifact at {featurerouter.model_path}\n")
         systems.remove("feature_router")
         routers.remove("feature")
+
+    # The reference must be a system that is actually going to run. Checked
+    # here, after the skips above and BEFORE retrieval: a reference whose
+    # artifact is missing would otherwise surface as a KeyError in the
+    # significance section, after every retrieval system had already run.
+    if args.reference not in systems:
+        raise SystemExit(
+            f"--reference {args.reference} is not among the systems that will run "
+            f"({', '.join(systems)}). If it was skipped above, its artifact is "
+            f"missing; train it or point the matching flag at the right file")
 
     ev = evaluator(
         # head_params only steers which artifact file is loaded here; nothing
@@ -552,6 +602,7 @@ def main():
         neuralrouter=neuralrouter,
         finetunedrouter=finetunedrouter,
         gaprouter=gaprouter,
+        nsgarouter=nsgarouter,
         featurerouter=featurerouter,
         promptrouter=PromptBasedRouter(model_path=args.prompt_model,
                                        tensor_parallel_size=args.prompt_tp))

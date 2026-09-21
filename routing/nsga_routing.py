@@ -72,14 +72,10 @@ import pyterrier as pt
 from sentence_transformers import SentenceTransformer
 from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression
-
-from pymoo.algorithms.moo.nsga2 import NSGA2
-from pymoo.core.callback import Callback
-from pymoo.core.problem import Problem
-from pymoo.indicators.hv import HV
-from pymoo.operators.crossover.sbx import SBX
-from pymoo.operators.mutation.pm import PM
-from pymoo.optimize import minimize
+# pymoo is NOT imported here. It is needed to SEARCH, never to ROUTE: the
+# evaluator imports this module to build the router, and joblib imports it to
+# unpickle LogisticRoutingHead. Neither should require the optimiser that
+# produced the weights, so it is imported inside search() alone.
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.feature_groups import ID2LABEL, encode_labels
@@ -113,45 +109,6 @@ SELECT = ("ndcg", "f1", "knee")
 # convergence curve: if it keeps climbing smoothly to the last generation,
 # with a signal as weak as this one, the search is most likely climbing noise.
 HV_REF = np.array([0.0, 0.0])
-
-
-class RoutingProblem(Problem):
-    """
-    The two metrics as a pymoo problem, vectorised over the population.
-
-    Vectorised (elementwise=False, pymoo's default) rather than one individual
-    at a time because the whole point of this formulation is that a fitness
-    evaluation is a matrix product: scoring the population at once turns a
-    generation into a couple of BLAS calls plus the metric loop.
-    """
-
-    def __init__(self, fn, n_var, bound):
-        super().__init__(n_var=n_var, n_obj=2,
-                         xl=np.full(n_var, -bound), xu=np.full(n_var, bound))
-        self._fn = fn
-
-    def _evaluate(self, X, out, *args, **kwargs):
-        out["F"] = self._fn(X)
-
-
-class FrontHistory(Callback):
-    """Per-generation record: hypervolume, front size and the best value of
-    each objective. Written next to the front so the convergence can be read
-    after the fact without re-running."""
-
-    def __init__(self):
-        super().__init__()
-        self.rows = []
-        self._hv = HV(ref_point=HV_REF)
-
-    def notify(self, algorithm):
-        F = algorithm.opt.get("F")
-        self.rows.append({"gen": algorithm.n_gen,
-                          "n_evals": algorithm.evaluator.n_eval,
-                          "front_size": len(F),
-                          "hypervolume": float(self._hv(F)),
-                          "macro_f1": float(-F[:, 0].min()),
-                          "ndcg": float(-F[:, 1].min())})
 
 
 class LogisticRoutingHead:
@@ -389,6 +346,72 @@ def selection_bias(n_evals, sd=0.0034):
     return sd * math.sqrt(2.0 * math.log(max(n_evals, 2)))
 
 
+def search(fn, n_var, bound, pop_size, n_gen, seed, sampling, verbose=True):
+    """
+    NSGA-II over [-bound, bound]^n_var, minimising `fn`.
+
+    :param fn: (n_pop, n_var) -> (n_pop, 2), vectorised over the population.
+    :param sampling: the initial population, seeded (see initial_population).
+    :returns: (pymoo result, per-generation history rows)
+
+    Everything pymoo lives in here, including the two subclasses it needs, so
+    importing this module for inference never touches the optimiser.
+    """
+    from pymoo.algorithms.moo.nsga2 import NSGA2
+    from pymoo.core.callback import Callback
+    from pymoo.core.problem import Problem
+    from pymoo.indicators.hv import HV
+    from pymoo.operators.crossover.sbx import SBX
+    from pymoo.operators.mutation.pm import PM
+    from pymoo.optimize import minimize
+
+    class RoutingProblem(Problem):
+        """
+        The two metrics as a pymoo problem, vectorised over the population
+        (elementwise=False, pymoo's default) rather than one individual at a
+        time: a fitness evaluation is a matrix product, so scoring the whole
+        population at once turns a generation into a couple of BLAS calls plus
+        the metric loop.
+        """
+
+        def __init__(self):
+            super().__init__(n_var=n_var, n_obj=2,
+                             xl=np.full(n_var, -bound), xu=np.full(n_var, bound))
+
+        def _evaluate(self, X, out, *args, **kwargs):
+            out["F"] = fn(X)
+
+    class FrontHistory(Callback):
+        """Per generation: hypervolume, front size, best of each objective --
+        written next to the front so convergence can be read after the fact."""
+
+        def __init__(self):
+            super().__init__()
+            self.rows = []
+            self._hv = HV(ref_point=HV_REF)
+
+        def notify(self, algorithm):
+            F = algorithm.opt.get("F")
+            self.rows.append({"gen": algorithm.n_gen,
+                              "n_evals": algorithm.evaluator.n_eval,
+                              "front_size": len(F),
+                              "hypervolume": float(self._hv(F)),
+                              "macro_f1": float(-F[:, 0].min()),
+                              "ndcg": float(-F[:, 1].min())})
+
+    algorithm = NSGA2(
+        pop_size=pop_size,
+        sampling=sampling,
+        crossover=SBX(prob=0.9, eta=15),
+        mutation=PM(eta=20),
+        eliminate_duplicates=True,
+    )
+    history = FrontHistory()
+    res = minimize(RoutingProblem(), algorithm, ("n_gen", n_gen), seed=seed,
+                   callback=history, verbose=verbose, save_history=False)
+    return res, history.rows
+
+
 def sorted_front(res):
     """(X, F) of the final non-dominated set, ordered along the first
     objective so the CSV reads from one end of the front to the other and the
@@ -451,21 +474,21 @@ def run(router, train_df, dev_df, args, cache_path=None):
         print(f"fitness mediata su {args.folds} fold del train "
               f"({len(y_train)} query); il dev non entra nella ricerca")
 
-    problem = RoutingProblem(fn, n_var=n_var, bound=args.bound)
-    algorithm = NSGA2(
-        pop_size=args.pop,
+    res, history_rows = search(
+        fn, n_var=n_var, bound=args.bound, pop_size=args.pop, n_gen=args.gen,
+        seed=args.seed,
         sampling=router.initial_population(x0, n_var, args.pop, args.bound,
                                            args.seed),
-        crossover=SBX(prob=0.9, eta=15),
-        mutation=PM(eta=20),
-        eliminate_duplicates=True,
-    )
-    history = FrontHistory()
-    res = minimize(problem, algorithm, ("n_gen", args.gen), seed=args.seed,
-                   callback=history, verbose=not args.quiet, save_history=False)
+        verbose=not args.quiet)
 
     X_front, F_front = sorted_front(res)
-    n_evals = int(res.algorithm.evaluator.n_eval)
+    # Read off the run when pymoo exposes it, derived otherwise: the exact
+    # attribute has moved between pymoo versions and this number is only used
+    # for the selection-bias line, which must not be what breaks a run.
+    try:
+        n_evals = int(res.algorithm.evaluator.n_eval)
+    except AttributeError:
+        n_evals = args.pop * (args.gen + 1)
     print(f"\nfronte finale: {len(F_front)} punti, {n_evals:,} valutazioni")
     print(f"bias di selezione atteso per questo budget: "
           f"{selection_bias(n_evals):.4f} "
@@ -479,7 +502,7 @@ def run(router, train_df, dev_df, args, cache_path=None):
     stem = Path(router.model_dir).stem + ("_shuffled" if args.shuffle_labels else "")
     front_path = FRONTS_DIR / f"{stem}_front.csv"
     front.to_csv(front_path, index=False)
-    pd.DataFrame(history.rows).to_csv(FRONTS_DIR / f"{stem}_history.csv", index=False)
+    pd.DataFrame(history_rows).to_csv(FRONTS_DIR / f"{stem}_history.csv", index=False)
     print(f"fronte scritto in {front_path}")
 
     sem_only = float(np.mean(ndcg_dev[1]))
