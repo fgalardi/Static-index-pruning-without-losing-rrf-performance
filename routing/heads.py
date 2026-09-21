@@ -343,8 +343,17 @@ class TorchMLPHead:
             torch.nn.Linear(self.hidden_dim, out_dim),
         )
 
-    def fit(self, X, y, eval_set=None, eval_ndcg=None, train_ndcg=None):
+    def fit(self, X, y, eval_set=None, eval_ndcg=None, train_ndcg=None,
+            select=True):
         """
+        :param select: False fits for exactly `epochs` epochs on ALL of X and
+            keeps the FINAL state -- no validation split, no early stopping,
+            no checkpoint, and eval_set ignored. This is the refit of a
+            cross-validated protocol: there the number of epochs is itself a
+            hyper-parameter, already chosen by the CV, so there is nothing
+            left to select and therefore nothing to hold out. Selecting a
+            checkpoint here would quietly reintroduce a fitted decision the
+            protocol had deliberately moved upstream.
         :param eval_set: (X_val, y_val) to early-stop on, instead of a slice
             of the training data. This matters whenever the training set is
             small or deliberately skewed -- a run trained only on wide-margin
@@ -382,7 +391,11 @@ class TorchMLPHead:
         train_ndcg = as_pair(train_ndcg)
         eval_ndcg = as_pair(eval_ndcg)
 
-        if eval_set is not None:
+        if not select:
+            X_train, y_train = X, y
+            ndcg_train = train_ndcg
+            X_val = y_val = ndcg_val = None
+        elif eval_set is not None:
             X_train, y_train = X, y
             ndcg_train = train_ndcg
             X_val = np.asarray(eval_set[0], dtype=np.float32)
@@ -410,7 +423,9 @@ class TorchMLPHead:
         # get the SMOOTH_WINDOW moving average; the loss does not, being
         # already an average over every validation query.
         select_key = self.select_on if self.select_on != "loss" else None
-        if select_key == "ndcg" and eval_ndcg is None:
+        if not select:
+            select_key = None
+        elif select_key == "ndcg" and eval_ndcg is None:
             print("  select_on='ndcg' needs eval_ndcg; falling back to the loss",
                   flush=True)
             select_key = None
@@ -419,8 +434,10 @@ class TorchMLPHead:
         device = self.device
         Xt = torch.from_numpy(X_train).to(device)
         yt = torch.from_numpy(y_train).to(device)
-        Xv = torch.from_numpy(X_val).to(device)
-        yv = torch.from_numpy(y_val).to(device)
+        # None under select=False: every later branch keys off Xv, so the
+        # absence of a validation split is expressed once, here.
+        Xv = None if X_val is None else torch.from_numpy(X_val).to(device)
+        yv = None if y_val is None else torch.from_numpy(y_val).to(device)
 
         self.model_ = self._build(X.shape[1], 2).to(device)
         optimizer = torch.optim.Adam(self.model_.parameters(), lr=self.lr)
@@ -432,9 +449,11 @@ class TorchMLPHead:
                 # Without the validation columns the two losses would be on
                 # different scales, and early stopping would compare a
                 # weighted training objective against an unweighted
-                # validation one.
-                print("  loss='weighted' but the eval set has no nDCG columns: "
-                      "the validation loss stays unweighted", flush=True)
+                # validation one. Silent under select=False, where there is
+                # no validation loss to be on the wrong scale.
+                if select:
+                    print("  loss='weighted' but the eval set has no nDCG columns: "
+                          "the validation loss stays unweighted", flush=True)
                 wv = None
             else:
                 wv = torch.from_numpy(gap_weights(ndcg_val[0] - ndcg_val[1])).to(device)
@@ -469,22 +488,28 @@ class TorchMLPHead:
 
             self.model_.eval()
             with torch.no_grad():
-                logits = self.model_(Xv)
-                val_loss = loss_fn(logits, yv, wv).item()
-                pred = logits.argmax(dim=1).cpu().numpy()
                 # The training loss re-measured in eval mode (dropout off) on
                 # the whole training set. The running average of the minibatch
                 # losses would NOT be comparable to val_loss: it is computed
                 # with dropout active and while the weights are still moving.
                 train_loss = loss_fn(self.model_(Xt), yt, wt).item()
-            stats = validation_metrics(pred, y_val, eval_ndcg)
+                if Xv is None:
+                    val_loss, stats = float("nan"), None
+                else:
+                    logits = self.model_(Xv)
+                    val_loss = loss_fn(logits, yv, wv).item()
+                    pred = logits.argmax(dim=1).cpu().numpy()
+                    stats = validation_metrics(pred, y_val, eval_ndcg)
             if select_key is not None:
                 seen.append(stats[select_key])
             history["x"].append(epoch + 1)
             history["train_loss"].append(train_loss)
             history["val_loss"].append(val_loss)
 
-            if self.verbose:
+            if self.verbose and stats is None:
+                print(f"  epoch {epoch + 1:3d}  train_loss {train_loss:.4f}  "
+                      f"(refit: no validation, final state kept)", flush=True)
+            elif self.verbose:
                 print(f"  epoch {epoch + 1:3d}  train_loss {train_loss:.4f}  "
                       f"val_loss {val_loss:.4f}  "
                       f"acc {stats['accuracy']:.3f}  routed {stats['routed']:>5}  "
@@ -492,6 +517,11 @@ class TorchMLPHead:
                       f"R(bm25) {stats['recall_bm25']:.3f}  "
                       f"f1 {stats['f1']:.3f}  "
                       f"ndcg {stats['ndcg']:.4f}", flush=True)
+
+            if Xv is None:
+                # No selection: the run always completes `epochs` epochs and
+                # the state it ends on IS the model.
+                continue
 
             # The score is the mean of the last SMOOTH_WINDOW validations,
             # while the checkpoint kept is the model at the LAST of them.
@@ -514,9 +544,11 @@ class TorchMLPHead:
             self.model_.load_state_dict(best_state)
         self.history_ = history
 
-        if self.plot_path:
+        if self.plot_path and X_val is not None:
             # Predictions from the RESTORED checkpoint, so every panel
-            # describes the head that actually gets saved.
+            # describes the head that actually gets saved. Skipped under
+            # select=False: three of the four panels are about a validation
+            # split that does not exist there.
             plot_diagnostics(
                 history,
                 train=(y_train, self.predict_proba(X_train)[:, 1]),
@@ -721,8 +753,14 @@ class TorchMLPRegressor(TorchMLPHead):
             torch.nn.Linear(self.hidden_dim, 1),
         )
 
-    def fit(self, X, y, eval_set=None, eval_ndcg=None, train_ndcg=None):
+    def fit(self, X, y, eval_set=None, eval_ndcg=None, train_ndcg=None,
+            select=True):
         """
+        :param select: False fits for exactly `epochs` epochs on ALL of X and
+            keeps the FINAL state, with no validation split and no early
+            stopping -- the refit of a cross-validated protocol, where the
+            epoch count is a hyper-parameter the CV has already fixed. Only
+            train_ndcg is required then.
         :param y: encoded labels. NOT the target -- the target is the gap.
             They are kept so the per-epoch line and the diagnostics report
             the same classification summary the classifier reports.
@@ -738,7 +776,7 @@ class TorchMLPRegressor(TorchMLPHead):
         if train_ndcg is None:
             raise ValueError("the regression target is ndcg_bm25 - ndcg_semantic; "
                              "pass train_ndcg=(ndcg_bm25, ndcg_semantic)")
-        if eval_set is None or eval_ndcg is None:
+        if select and (eval_set is None or eval_ndcg is None):
             raise ValueError("pass eval_set and eval_ndcg: the loss is measured "
                              "there and it is what decides which checkpoint is kept")
 
@@ -749,16 +787,18 @@ class TorchMLPRegressor(TorchMLPHead):
 
         gap_tr = (np.asarray(train_ndcg[0], dtype=np.float64)
                   - np.asarray(train_ndcg[1], dtype=np.float64)).astype(np.float32)
-        X_val = np.asarray(eval_set[0], dtype=np.float32)
-        y_val = np.asarray(eval_set[1]).astype(np.int64)
-        gap_va = (np.asarray(eval_ndcg[0], dtype=np.float64)
-                  - np.asarray(eval_ndcg[1], dtype=np.float64)).astype(np.float32)
+        has_val = eval_set is not None and eval_ndcg is not None
+        X_val = np.asarray(eval_set[0], dtype=np.float32) if has_val else None
+        y_val = np.asarray(eval_set[1]).astype(np.int64) if has_val else None
+        gap_va = ((np.asarray(eval_ndcg[0], dtype=np.float64)
+                   - np.asarray(eval_ndcg[1], dtype=np.float64)).astype(np.float32)
+                  if has_val else None)
 
         device = self.device
         Xt = torch.from_numpy(X).to(device)
         gt = torch.from_numpy(gap_tr).to(device)
-        Xv = torch.from_numpy(X_val).to(device)
-        gv = torch.from_numpy(gap_va).to(device)
+        Xv = None if X_val is None else torch.from_numpy(X_val).to(device)
+        gv = None if gap_va is None else torch.from_numpy(gap_va).to(device)
 
         self.model_ = self._build(X.shape[1]).to(device)
         optimizer = torch.optim.Adam(self.model_.parameters(), lr=self.lr)
@@ -766,6 +806,8 @@ class TorchMLPRegressor(TorchMLPHead):
                    else torch.nn.HuberLoss(delta=self.huber_delta))
 
         select_key = self.select_on if self.select_on != "loss" else None
+        if not select:
+            select_key = None
         seen = []
         best_score, best_state, bad_epochs = -float("inf"), None, 0
         history = {"x": [], "train_loss": [], "val_loss": [], "best_x": None}
@@ -783,32 +825,42 @@ class TorchMLPRegressor(TorchMLPHead):
 
             self.model_.eval()
             with torch.no_grad():
-                pred_va = self.model_(Xv).squeeze(-1)
-                val_loss = loss_fn(pred_va, gv).item()
                 # Re-measured with dropout off, for the same reason the
                 # classifier re-measures it: the running average of the
                 # minibatch losses is not comparable to the validation one.
                 train_loss = loss_fn(self.model_(Xt).squeeze(-1), gt).item()
-                pred_va = pred_va.cpu().numpy()
-
-            # Reported at gap > 0: the theoretical optimum for an unbiased
-            # estimator, and the operating point BEFORE any tuning. The
-            # threshold that ships is chosen afterwards, on a different
-            # split, and is not this one.
-            stats = validation_metrics(np.where(pred_va > 0, 0, 1), y_val, eval_ndcg)
+                if Xv is None:
+                    val_loss, pred_va, stats = float("nan"), None, None
+                else:
+                    pred_va = self.model_(Xv).squeeze(-1)
+                    val_loss = loss_fn(pred_va, gv).item()
+                    pred_va = pred_va.cpu().numpy()
+                    # Reported at gap > 0: the theoretical optimum for an
+                    # unbiased estimator, and the operating point BEFORE any
+                    # tuning. The threshold that ships is chosen afterwards,
+                    # on a different split, and is not this one.
+                    stats = validation_metrics(np.where(pred_va > 0, 0, 1),
+                                               y_val, eval_ndcg)
             if select_key is not None:
                 seen.append(stats[select_key])
             history["x"].append(epoch + 1)
             history["train_loss"].append(train_loss)
             history["val_loss"].append(val_loss)
 
-            if self.verbose:
+            if self.verbose and stats is None:
+                print(f"  epoch {epoch + 1:3d}  train_{self.loss} {train_loss:.5f}  "
+                      f"(refit: no validation, final state kept)", flush=True)
+            elif self.verbose:
                 print(f"  epoch {epoch + 1:3d}  train_{self.loss} {train_loss:.5f}  "
                       f"eval_{self.loss} {val_loss:.5f}  "
                       f"MAE {np.abs(pred_va - gap_va).mean():.4f}  "
                       f"pred in [{pred_va.min():+.3f}, {pred_va.max():+.3f}]  "
                       f"routed {stats['routed']:>4}  "
                       f"f1 {stats['f1']:.3f}  ndcg {stats['ndcg']:.4f}", flush=True)
+
+            if Xv is None:
+                # No selection: the state the run ends on IS the model.
+                continue
 
             score = (float(np.mean(seen[-SMOOTH_WINDOW:])) if select_key
                      else -val_loss)
@@ -828,11 +880,12 @@ class TorchMLPRegressor(TorchMLPHead):
             self.model_.load_state_dict(best_state)
         self.history_ = history
 
-        if self.plot_path:
+        if self.plot_path and X_val is not None:
             # The squashed score, so the shared 2x2 figure reads exactly as it
             # does for the classifier: a ROC on a score whose high end is
             # bm25, and a confusion matrix at the 0.5 that corresponds to a
-            # predicted gap of zero.
+            # predicted gap of zero. Skipped under select=False, which has no
+            # validation split for three of the four panels.
             plot_diagnostics(
                 history,
                 train=(y, self.predict_proba(X)[:, 1]),

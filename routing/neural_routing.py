@@ -1,4 +1,7 @@
 import argparse
+import itertools
+import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -9,6 +12,7 @@ import pandas as pd
 import pyterrier as pt
 from sentence_transformers import SentenceTransformer
 from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.feature_groups import ID2LABEL, encode_labels
@@ -17,6 +21,53 @@ from data.feature_groups import ID2LABEL, encode_labels
 from routing.heads import (LOSSES, REG_LOSSES, SELECT_ON, TorchMLPHead,
                            TorchMLPRegressor, TorchRBFHead, macro_f1,
                            router_ndcg)
+
+# Two training protocols, kept explicit rather than folded into one flag.
+# They differ in WHICH MODEL ENDS UP IN THE ARTIFACT, which is not something a
+# number of folds should decide silently:
+#
+#   holdout -- one stratified slice of the training set is held out, the head
+#              watches its loss there, and the checkpoint with the lowest one
+#              IS the model that ships. The shipped model saw 90% of the data
+#              and its epoch count was chosen on data it never trained on.
+#
+#   cv      -- k stratified folds fit k models, used ONLY to estimate two
+#              things: which hyper-parameter configuration is best, and how
+#              many optimiser steps it takes. Those k models are then thrown
+#              away and a fresh one is fitted on 100% of the training set for
+#              exactly that many steps, with no validation and no early
+#              stopping -- because the epoch count has become a
+#              hyper-parameter and the CV has already chosen it.
+#
+# Both end the same way: the threshold is tuned on --dev, which neither
+# protocol touches before that point.
+PROTOCOLS = ("holdout", "cv")
+
+# The cv protocol in stages, so the expensive one is not repeated to redo a
+# cheap one. The grid writes its table and its winner to disk; the fit reads
+# the winner; the calibration reloads the artifact. Retuning a threshold with
+# a different criterion costs seconds instead of k x |grid| trainings.
+STAGES = ("all", "grid", "fit", "calibrate")
+
+# The default search space. Deliberately small: with k folds the standard
+# error of a configuration's mean is around 0.0015 in dev-nDCG terms against a
+# real spread between configurations of about 0.002, so the expected selection
+# bias -- the maximum of |grid| noisy estimates, which grows like
+# sqrt(2 ln |grid|) -- already exceeds the signal at four configurations and
+# keeps growing. A wider grid does not buy a better winner, it buys a luckier
+# one. Report the distribution over the grid, not the maximum.
+#
+# The axes are the ones where the data gives theory something to say: ~98k
+# parameters on ~2300 queries whose target is 40-45% measurement noise, so
+# what matters is how hard the model is constrained. Learning rate is here as
+# optimisation hygiene; batch size is not an axis at all, being mostly the
+# learning rate in disguise, and the epoch count is not one either -- the CV
+# derives it per configuration from the loss curves.
+DEFAULT_GRID = {
+    "hidden_dim": [32, 128, 256],
+    "dropout": [0.1, 0.4],
+    "lr": [3e-4, 1e-3],
+}
 
 # encoder -> (path, query prefix, whether to L2-normalise)
 #
@@ -60,6 +111,7 @@ TORCH_HEADS = ("mlp", "rbf", "mlp-reg")
 HEADS_DIR = Path("./artifacts/heads")
 EMBEDDINGS_DIR = Path("./artifacts/embeddings")
 PLOTS_DIR = Path("./artifacts/plots")
+GRIDS_DIR = Path("./artifacts/grids")
 
 # How the decision threshold on P(semantic) is chosen once the head is
 # trained. "none" keeps 0.5, which is what argmax over the two softmax
@@ -214,6 +266,147 @@ def tune_threshold(p_semantic, y_true, criterion="f1", ndcg=None):
     return float(np.median(grid[widest])), best, float(base)
 
 
+def stratified_folds(labels, n_splits=5, seed=42):
+    """
+    k stratified folds as a list of (train indices, eval indices).
+
+    Disjoint folds rather than k independent random slices: each query lands
+    in the eval side exactly once, so the k losses together cover the whole
+    training set instead of resampling a tenth of it k times. Same cost, less
+    variance, and no query counted twice.
+    """
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    return [(tr, ev) for tr, ev in skf.split(np.zeros(len(labels)), labels)]
+
+
+def steps_per_epoch(n_rows, batch_size):
+    """Optimiser steps in one epoch, matching the heads' own batching loop."""
+    return max(1, math.ceil(n_rows / max(batch_size, 1)))
+
+
+def expand_grid(grid):
+    """The cartesian product of a {name: [values]} dict, as a list of dicts."""
+    keys = sorted(grid)
+    return [dict(zip(keys, combo))
+            for combo in itertools.product(*(grid[k] for k in keys))]
+
+
+def cross_validate(fit_fold, folds, verbose=True):
+    """
+    Fit one model per fold and summarise each run by the MINIMUM of its
+    validation loss curve and the epoch that reached it.
+
+    :param fit_fold: (fold) -> the head's `history_` dict.
+    :returns: a DataFrame with one row per fold.
+
+    A note on what the minimum is worth. It is a minimum over ~epochs draws of
+    a noisy curve, so it is biased downward, and averaging k of them does not
+    remove that bias -- it preserves it. The comparison between configurations
+    stays fair only if every configuration takes the same number of draws,
+    which is why the grid runs with early stopping OFF and a fixed epoch
+    count: otherwise it would systematically prefer whichever configuration
+    happened to run longer.
+    """
+    rows = []
+    curves = []
+    for i, fold in enumerate(folds):
+        history = fit_fold(fold)
+        losses = np.asarray(history["val_loss"], dtype=float)
+        best = int(np.nanargmin(losses))
+        curves.append(losses)
+        rows.append({"fold": i, "best_loss": float(losses[best]),
+                     "best_epoch": int(history["x"][best]),
+                     "n_train": len(fold[0]), "epochs_run": len(history["x"])})
+        if verbose:
+            print(f"    fold {i}: best {losses[best]:.5f} @ epoch "
+                  f"{history['x'][best]}", flush=True)
+    return pd.DataFrame(rows), curves
+
+
+def grid_search(configs, fit_fold_for, folds, verbose=True):
+    """
+    cross_validate every configuration.
+
+    :param fit_fold_for: (config, fold) -> the head's `history_` dict.
+    :returns: (DataFrame with one row per (config, fold), {config index:
+        [per-fold loss curves]}).
+    """
+    frames, curves = [], {}
+    for j, config in enumerate(configs):
+        if verbose:
+            pretty = "  ".join(f"{k}={v}" for k, v in sorted(config.items()))
+            print(f"  [{j + 1}/{len(configs)}] {pretty}", flush=True)
+        df, folds_curves = cross_validate(
+            lambda fold, c=config: fit_fold_for(c, fold), folds, verbose)
+        for key, value in config.items():
+            df[key] = value
+        df["config"] = j
+        frames.append(df)
+        curves[j] = folds_curves
+        if verbose:
+            print(f"      mean {df.best_loss.mean():.5f} "
+                  f"(sd {df.best_loss.std(ddof=1):.5f})  "
+                  f"median epoch {int(df.best_epoch.median())}", flush=True)
+    return pd.concat(frames, ignore_index=True), curves
+
+
+def select_config(results, configs):
+    """
+    The configuration with the lowest MEAN of the per-fold minima, plus the
+    per-configuration summary.
+
+    :param configs: the list that was searched, in the order grid_search saw
+        it -- the winner is returned from it verbatim, so its values keep the
+        types they were written with.
+
+    The epoch count comes back as the MEDIAN of the k arg-minima, not the
+    mean: each is the minimum of a noisy curve, and one unlucky fold drags an
+    average. Look at `epoch_sd` before believing it -- if the k arg-minima
+    disagree wildly the loss curve is flat, the epoch count is not a real
+    hyper-parameter, and the honest thing is to say so rather than to report a
+    median of noise.
+    """
+    summary = (results.groupby("config")
+               .agg(mean_loss=("best_loss", "mean"),
+                    sd_loss=("best_loss", "std"),
+                    median_epoch=("best_epoch", "median"),
+                    epoch_sd=("best_epoch", "std"),
+                    fold_rows=("n_train", "mean"))
+               .sort_values("mean_loss"))
+    best = int(summary.index[0])
+    # Taken from the list that was searched, not rebuilt from the DataFrame:
+    # a frame holding both ints and floats upcasts the lot, and a hidden_dim
+    # that comes back as 256.0 is a TypeError inside torch.nn.Linear at refit
+    # time -- long after the grid that would have to be repeated.
+    config = dict(configs[best])
+    epochs = int(round(float(summary.loc[best, "median_epoch"])))
+    return config, epochs, summary
+
+
+def flatness(curves, epoch, span=0.3):
+    """
+    Is the mean CV loss curve flat around `epoch`?
+
+    Compares the mean loss at epoch +- span against the mean at epoch, in
+    units of the standard error across folds. Under 1 the refit is insensitive
+    to the exact epoch count -- which also settles whether the epochs/steps
+    conversion below matters at all -- and that is worth one line in the
+    write-up rather than a silent assumption.
+    """
+    M = np.vstack([c[:min(len(c) for c in curves)] for c in curves])
+    mean, n_epochs = M.mean(axis=0), M.shape[1]
+    se = M.std(axis=0, ddof=1) / math.sqrt(M.shape[0])
+    i = min(max(epoch - 1, 0), n_epochs - 1)
+    lo = min(max(int(round(epoch * (1 - span))) - 1, 0), n_epochs - 1)
+    hi = min(max(int(round(epoch * (1 + span))) - 1, 0), n_epochs - 1)
+    ref = se[i] if se[i] > 0 else float("nan")
+    return {"loss_at": float(mean[i]),
+            "loss_lo": float(mean[lo]), "loss_hi": float(mean[hi]),
+            "se_at": float(se[i]),
+            "z_lo": float((mean[lo] - mean[i]) / ref),
+            "z_hi": float((mean[hi] - mean[i]) / ref)}
+
+
 def stratified_split(labels, fraction, seed=42):
     """
     (training indices, eval indices), with the eval side keeping the label mix
@@ -314,25 +507,179 @@ class NeuralRouter:
             np.save(cache_path, emb)
         return emb
 
-    def _new_head(self):
+    def _needs_ndcg(self, head):
+        """Whether this head's fit() cannot run without the two per-query nDCG
+        columns: the regressor's target IS the gap, and loss='weighted'
+        weights every example by it."""
+        return (isinstance(head, TorchMLPRegressor)
+                or getattr(head, "loss", "bce") == "weighted")
+
+    def _new_head(self, **overrides):
+        """
+        A fresh head, `head_params` optionally overridden per call.
+
+        The overrides are what makes a grid possible without the router
+        knowing anything about grids: a configuration is just a dict of
+        constructor arguments.
+        """
+        params = {**self.head_params, **overrides}
         if self.head_kind == "logreg":
             return LogisticRegression(max_iter=1000)
         if self.head_kind == "rbf":
-            return TorchRBFHead(**self.head_params)
+            return TorchRBFHead(**params)
         if self.head_kind == "mlp-reg":
-            return TorchMLPRegressor(**self.head_params)
-        return TorchMLPHead(**self.head_params)
+            return TorchMLPRegressor(**params)
+        return TorchMLPHead(**params)
+
+    # --- the four stages ---------------------------------------------------
+
+    def prepare(self, df, cache_path=None):
+        """
+        (embeddings, encoded labels, (ndcg_bm25, ndcg_semantic) or None).
+
+        The only stage that touches the encoder, so everything downstream is
+        arrays and can be exercised without a GPU or a retrieval index.
+        """
+        X = self.embed(df["query"], cache_path)
+        y = encode_labels(df["label"]).to_numpy()
+        ndcg = ((df["ndcg_bm25"].to_numpy(), df["ndcg_semantic"].to_numpy())
+                if {"ndcg_bm25", "ndcg_semantic"} <= set(df.columns) else None)
+        return X, y, ndcg
+
+    def _fit_head(self, X, y, ndcg=None, eval_set=None, eval_ndcg=None,
+                  select=True, **overrides):
+        """Fit a head WITHOUT touching self.head -- the folds of a grid must
+        not clobber the artifact the router is holding."""
+        head = self._new_head(**overrides)
+        kwargs = {}
+        if isinstance(head, TorchMLPHead):
+            kwargs["select"] = select
+            if eval_set is not None:
+                kwargs["eval_set"] = eval_set
+                if eval_ndcg is not None:
+                    kwargs["eval_ndcg"] = eval_ndcg
+            if self._needs_ndcg(head):
+                if ndcg is None:
+                    raise ValueError(
+                        f"--head {self.head_kind} / --loss "
+                        f"{getattr(head, 'loss', 'bce')} needs ndcg_bm25 / "
+                        "ndcg_semantic in the training parquet; regenerate it "
+                        "with data/label_generator.py")
+                kwargs["train_ndcg"] = ndcg
+        # Anything else is a scikit-learn estimator whose fit() takes X and y
+        # only: passing eval_set to LogisticRegression is a TypeError, so the
+        # caller's eval set is dropped here rather than three frames deeper.
+        return head.fit(X, y, **kwargs)
+
+    def fit(self, X, y, ndcg=None, eval_set=None, eval_ndcg=None,
+            select=True, **overrides):
+        """Fit the head the router will ship, and reset its operating point to
+        the untuned one. calibrate() moves it afterwards."""
+        self.head = self._fit_head(X, y, ndcg, eval_set=eval_set,
+                                   eval_ndcg=eval_ndcg, select=select,
+                                   **overrides)
+        self._set_threshold(DEFAULT_THRESHOLD)
+        return self.head
+
+    def fit_fold(self, X, y, ndcg, fold, **overrides):
+        """One fold of a cross-validation: fit on its training indices,
+        validate on its eval indices, return the loss history. The head itself
+        is discarded -- only the curve is wanted."""
+        tr, ev = fold
+        head = self._fit_head(
+            X[tr], y[tr], None if ndcg is None else tuple(a[tr] for a in ndcg),
+            eval_set=(X[ev], y[ev]),
+            eval_ndcg=None if ndcg is None else tuple(a[ev] for a in ndcg),
+            select=True, verbose=False, plot_path=None, **overrides)
+        return head.history_
+
+    def calibrate(self, X_dev, y_dev, ndcg_dev=None, criterion="none"):
+        """
+        Move the operating point, on a split the fitted weights have never
+        seen, and report enough to tell an operating point from a collapse.
+
+        Returns the threshold, which is also written onto the head so the
+        artifact carries it.
+        """
+        if criterion == "none":
+            return self.decision_threshold()
+        if criterion == "ndcg" and ndcg_dev is None:
+            print("--tune-threshold ndcg needs ndcg_bm25 / ndcg_semantic in "
+                  "--dev; keeping the 0.5 of argmax")
+            return self.decision_threshold()
+
+        p_dev = self.classifier().predict_proba(X_dev)[:, 1]
+        thr, tuned, base = tune_threshold(p_dev, y_dev, criterion, ndcg=ndcg_dev)
+        self._set_threshold(thr)
+        pred = (p_dev >= thr).astype(int)
+        n_bm25 = int((pred == 0).sum())
+        print(f"threshold tuned on {len(y_dev)} dev queries ({criterion}): "
+              f"{DEFAULT_THRESHOLD:.2f} -> {thr:.4f}   "
+              f"{criterion} {base:.4f} -> {tuned:.4f}   "
+              f"({n_bm25}/{len(y_dev)} dev queries sent to bm25)")
+        gap_scale = getattr(self.classifier(), "gap_scale", None)
+        if gap_scale is not None:
+            # The number a reader of the thesis needs is the threshold in nDCG
+            # units, not the squashed score it is stored as. Inverse of the
+            # logistic in TorchMLPRegressor.predict_proba, guarded at the two
+            # endpoints the search can return.
+            if 0.0 < thr < 1.0:
+                gap_thr = -gap_scale * math.log(1.0 / (1.0 - thr) - 1.0)
+                print(f"  i.e. divert to bm25 when the predicted gap exceeds "
+                      f"{gap_thr:+.4f} nDCG")
+            else:
+                print("  i.e. a degenerate threshold: no predicted gap "
+                      "corresponds to it")
+        if ndcg_dev is not None:
+            # The numbers that say whether this is an operating point or a
+            # collapse: what not routing at all would have scored, and how
+            # much of the oracle's margin the router recovers.
+            sem_only = float(np.mean(ndcg_dev[1]))
+            bm25_only = float(np.mean(ndcg_dev[0]))
+            oracle = float(np.maximum(ndcg_dev[0], ndcg_dev[1]).mean())
+            routed_ndcg = router_ndcg(pred, *ndcg_dev)
+            ceiling = oracle - sem_only
+            share = (f"{(routed_ndcg - sem_only) / ceiling:.1%}"
+                     if ceiling > 0 else "n/a")
+            print(f"  dev nDCG@10: router {routed_ndcg:.4f}   "
+                  f"solo denso {sem_only:.4f}   solo bm25 {bm25_only:.4f}   "
+                  f"oracolo {oracle:.4f}   ({share} del soffitto)")
+        # The other criteria at the same point, so the cost of the one that
+        # was optimised is visible rather than inferred.
+        for other in THRESHOLD_SCORERS:
+            if other == criterion or (other == "ndcg" and ndcg_dev is None):
+                continue
+            print(f"  at that threshold: {other} "
+                  f"{THRESHOLD_SCORERS[other](pred, y_dev, ndcg_dev):.4f}")
+        if n_bm25 in (0, len(y_dev)):
+            # The search reached an endpoint of the grid: the head never
+            # separates the classes well enough for any split to beat sending
+            # everything one way. Worth shouting about, because the router has
+            # stopped routing.
+            print("  WARNING: the tuned threshold is degenerate -- every dev "
+                  "query goes to one system, so the router is not routing. "
+                  "Read this as a result about the head, not as an operating "
+                  "point to report")
+        print("  (dev figures -- the threshold is a fitted parameter, so read "
+              "it on test)")
+        return thr
+
+    def save(self):
+        Path(self.model_dir).parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(self.head, self.model_dir)
+        print(f"head saved to {self.model_dir}")
+        return self.model_dir
+
+    # --- the holdout protocol, as one call ---------------------------------
 
     def train(self, train_df, cache_path=None, eval_df=None,
               threshold_criterion="none", select_fraction=0.0, seed=42):
         """
-        Fits the head and saves it. Deliberately reports nothing beyond the
-        per-epoch validation line and, when tuning is on, the threshold
-        search: the two routers were previously scored on different sets
-        here (this one on dev, the feature router on a held-out slice of the
-        training pool), which made their numbers look comparable when they
-        were not. All evaluation goes through evaluation/evaluator.py, where
-        every system is measured on the same queries.
+        The holdout protocol end to end: prepare, fit, calibrate, save.
+
+        Kept as one entry point because every command written before the
+        stages existed goes through it, and because for this protocol there is
+        nothing to stage -- the whole thing is one training.
 
         :param eval_df: labelled queries used for the threshold search, and --
             only when select_fraction is 0 -- for early stopping too. Its
@@ -342,47 +689,29 @@ class NeuralRouter:
             that re-encoding it costs nothing.
         :param select_fraction: fraction of the TRAINING set held out,
             stratified on the label, for the head to watch its loss on and
-            select its checkpoint. With it, --dev is never seen during
-            fitting and is used for the decision threshold alone, so the
-            selection and the tuning happen on different queries. 0 keeps the
-            older protocol, where --dev does both. Required by the regression
+            select its checkpoint. With it, --dev is never seen during fitting
+            and is used for the decision threshold alone. 0 keeps the older
+            behaviour, where --dev does both. Required by the regression
             heads, which have no internal validation path.
-        :param threshold_criterion: what the decision threshold is chosen on
-            using eval_df -- "ndcg" for the router's own mean nDCG@10,
-            "f1" for macro F1, "accuracy" for the plain fraction of correct
-            decisions, "none" to keep the 0.5 of argmax. Anything but "none"
-            needs eval_df.
         """
-        def ndcg_pair(df):
-            """The two per-query nDCG@10 columns, as the head expects them."""
-            return (df["ndcg_bm25"].to_numpy(), df["ndcg_semantic"].to_numpy())
-
-        has_ndcg_train = {"ndcg_bm25", "ndcg_semantic"} <= set(train_df.columns)
-        X = self.embed(train_df["query"], cache_path)
-        y = encode_labels(train_df["label"]).to_numpy()
-
-        head = self._new_head()
-        is_reg = isinstance(head, TorchMLPRegressor)
-        fit_kwargs = {}
-
-        # The regressor's target IS the gap, and loss="weighted" weights each
-        # example by what the choice is worth on that query; both need the two
-        # nDCG columns. Checked before the queries are encoded.
-        needs_ndcg = is_reg or getattr(head, "loss", "bce") == "weighted"
-        if needs_ndcg and not has_ndcg_train:
+        X, y, ndcg_train = self.prepare(train_df, cache_path)
+        head_probe = self._new_head()
+        is_reg = isinstance(head_probe, TorchMLPRegressor)
+        if self._needs_ndcg(head_probe) and ndcg_train is None:
             raise ValueError(
-                f"--head {self.head_kind} / --loss {getattr(head, 'loss', 'bce')} "
-                "needs ndcg_bm25 / ndcg_semantic in the training parquet; "
-                "regenerate it with data/label_generator.py")
+                f"--head {self.head_kind} / --loss "
+                f"{getattr(head_probe, 'loss', 'bce')} needs ndcg_bm25 / "
+                "ndcg_semantic in the training parquet; regenerate it with "
+                "data/label_generator.py")
 
-        ndcg_train = ndcg_pair(train_df) if has_ndcg_train else None
+        eval_set = eval_ndcg = None
         if select_fraction > 0:
             tr_idx, ev_idx = stratified_split(y, select_fraction, seed)
-            fit_kwargs["eval_set"] = (X[ev_idx], y[ev_idx])
+            eval_set = (X[ev_idx], y[ev_idx])
             if ndcg_train is not None:
                 # Both sides follow the same indices, otherwise the targets
                 # and the weights would be paired with the wrong queries.
-                fit_kwargs["eval_ndcg"] = tuple(a[ev_idx] for a in ndcg_train)
+                eval_ndcg = tuple(a[ev_idx] for a in ndcg_train)
                 ndcg_train = tuple(a[tr_idx] for a in ndcg_train)
             X, y = X[tr_idx], y[tr_idx]
             print(f"checkpoint selected on {len(ev_idx)} queries held out of the "
@@ -393,107 +722,31 @@ class NeuralRouter:
                 f"--head {self.head_kind} needs --select-fraction > 0: its loss has "
                 "to be watched on some split, and that split must not be --dev, "
                 "which the threshold is tuned on")
-        if needs_ndcg:
-            fit_kwargs["train_ndcg"] = ndcg_train
 
-        # Encoded once and reused for both early stopping and the threshold
-        # search, so the dev queries are never embedded twice -- and so the
-        # linear probe, which has no early stopping, still gets a tuned
-        # threshold. That combination is the purest form of the plug-in
-        # method: a calibrated probability estimate plus a threshold.
         X_dev = y_dev = ndcg_dev = None
         if eval_df is not None:
-            X_dev = self.embed(eval_df["query"])
-            y_dev = encode_labels(eval_df["label"]).to_numpy()
-            if {"ndcg_bm25", "ndcg_semantic"} <= set(eval_df.columns):
-                # Both columns, so each dev query can be scored with whichever
-                # system the router picked for it.
-                ndcg_dev = ndcg_pair(eval_df)
+            X_dev, y_dev, ndcg_dev = self.prepare(eval_df)
             if select_fraction > 0:
                 print("--dev is used for the decision threshold only; the "
                       "checkpoint was selected on the split held out of the "
                       "training set")
-            elif not isinstance(head, TorchMLPHead):
+            elif not isinstance(head_probe, TorchMLPHead):
                 print("head='logreg' has no early stopping; the eval set is used "
                       "only for the decision threshold")
             else:
-                fit_kwargs["eval_set"] = (X_dev, y_dev)
-                if ndcg_dev is not None:
-                    fit_kwargs["eval_ndcg"] = ndcg_dev
-                else:
+                eval_set, eval_ndcg = (X_dev, y_dev), ndcg_dev
+                if ndcg_dev is None:
                     print("the eval set has no ndcg_bm25 / ndcg_semantic columns, "
                           "so the router's nDCG cannot be reported")
 
-        self.head = head.fit(X, y, **fit_kwargs)
-        self._set_threshold(DEFAULT_THRESHOLD)
-        if threshold_criterion != "none":
-            if X_dev is None:
-                print(f"--tune-threshold {threshold_criterion} needs --dev; "
-                      "keeping the 0.5 of argmax")
-            elif threshold_criterion == "ndcg" and ndcg_dev is None:
-                print("--tune-threshold ndcg needs ndcg_bm25 / ndcg_semantic in "
-                      "--dev; keeping the 0.5 of argmax")
-            else:
-                p_dev = self.head.predict_proba(X_dev)[:, 1]
-                thr, tuned, base = tune_threshold(p_dev, y_dev, threshold_criterion,
-                                                  ndcg=ndcg_dev)
-                self._set_threshold(thr)
-                pred = (p_dev >= thr).astype(int)
-                n_bm25 = int((pred == 0).sum())
-                print(f"threshold tuned on {len(y_dev)} dev queries "
-                      f"({threshold_criterion}): "
-                      f"{DEFAULT_THRESHOLD:.2f} -> {thr:.4f}   "
-                      f"{threshold_criterion} {base:.4f} -> {tuned:.4f}   "
-                      f"({n_bm25}/{len(y_dev)} dev queries sent to bm25)")
-                if is_reg:
-                    # The number a reader of the thesis needs is the threshold
-                    # in nDCG units, not the squashed score it is stored as.
-                    # Inverse of the logistic in TorchMLPRegressor.predict_proba,
-                    # guarded at the two endpoints the search can return.
-                    if 0.0 < thr < 1.0:
-                        gap_thr = -self.head.gap_scale * np.log(1.0 / (1.0 - thr) - 1.0)
-                        print(f"  i.e. divert to bm25 when the predicted gap "
-                              f"exceeds {gap_thr:+.4f} nDCG")
-                    else:
-                        print("  i.e. a degenerate threshold: no predicted gap "
-                              "corresponds to it")
-                if ndcg_dev is not None:
-                    # The numbers that say whether this is an operating point or
-                    # a collapse: what not routing at all would have scored, and
-                    # how much of the oracle's margin the router recovers.
-                    sem_only = float(np.mean(ndcg_dev[1]))
-                    bm25_only = float(np.mean(ndcg_dev[0]))
-                    oracle = float(np.maximum(ndcg_dev[0], ndcg_dev[1]).mean())
-                    routed_ndcg = router_ndcg(pred, *ndcg_dev)
-                    ceiling = oracle - sem_only
-                    share = (f"{(routed_ndcg - sem_only) / ceiling:.1%}"
-                             if ceiling > 0 else "n/a")
-                    print(f"  dev nDCG@10: router {routed_ndcg:.4f}   "
-                          f"solo denso {sem_only:.4f}   solo bm25 {bm25_only:.4f}   "
-                          f"oracolo {oracle:.4f}   ({share} del soffitto)")
-                # The other criteria at the same point, so the cost of the one
-                # that was optimised is visible rather than inferred.
-                for other in THRESHOLD_SCORERS:
-                    if other == threshold_criterion:
-                        continue
-                    if other == "ndcg" and ndcg_dev is None:
-                        continue
-                    print(f"  at that threshold: {other} "
-                          f"{THRESHOLD_SCORERS[other](pred, y_dev, ndcg_dev):.4f}")
-                if n_bm25 in (0, len(y_dev)):
-                    # The search reached an endpoint of the grid: the head
-                    # never separates the classes well enough for any split
-                    # to beat sending everything one way. Worth shouting
-                    # about, because the router has stopped routing.
-                    print("  WARNING: the tuned threshold is degenerate -- every "
-                          "dev query goes to one system, so the router is not "
-                          "routing. Read this as a result about the head, not "
-                          "as an operating point to report")
-                print("  (dev figures -- the threshold is a fitted parameter, "
-                      "so read it on test)")
-        Path(self.model_dir).parent.mkdir(parents=True, exist_ok=True)
-        joblib.dump(self.head, self.model_dir)
-        print(f"head saved to {self.model_dir}")
+        self.fit(X, y, ndcg_train, eval_set=eval_set, eval_ndcg=eval_ndcg,
+                 select=True)
+        if threshold_criterion != "none" and X_dev is None:
+            print(f"--tune-threshold {threshold_criterion} needs --dev; "
+                  "keeping the 0.5 of argmax")
+        elif threshold_criterion != "none":
+            self.calibrate(X_dev, y_dev, ndcg_dev, threshold_criterion)
+        self.save()
         return self.head
 
     def _set_threshold(self, value):
@@ -533,6 +786,94 @@ class NeuralRouter:
         )
 
 
+def run_cv(router, train_df, eval_df, args, cache_path=None):
+    """
+    The cv protocol, in stages: grid -> refit -> calibrate.
+
+    The grid writes its full table and its winner next to the artifact, and
+    the later stages read them back, so `--stage calibrate` retunes a
+    threshold in seconds instead of repeating k x |grid| trainings.
+    """
+    stem = Path(router.model_dir).stem
+    GRIDS_DIR.mkdir(parents=True, exist_ok=True)
+    grid_path = GRIDS_DIR / f"{stem}_grid.csv"
+    best_path = GRIDS_DIR / f"{stem}_best.json"
+
+    X, y, ndcg = router.prepare(train_df, cache_path)
+
+    if args.stage in ("all", "grid"):
+        grid = json.loads(args.grid) if args.grid else DEFAULT_GRID
+        configs = expand_grid(grid)
+        folds = stratified_folds(y, args.folds, args.seed)
+        print(f"grid: {len(configs)} configurations x {args.folds} folds = "
+              f"{len(configs) * args.folds} trainings, early stopping off, "
+              f"{args.epochs} epochs each")
+        results, curves = grid_search(
+            configs,
+            lambda config, fold: router.fit_fold(X, y, ndcg, fold, **config),
+            folds)
+        results.to_csv(grid_path, index=False)
+        config, epochs_cv, summary = select_config(results, configs)
+        print(f"\ngrid written to {grid_path}")
+        print(summary.to_string(float_format=lambda v: f"{v:.5f}"))
+        # The spread across the grid against the spread across folds: if the
+        # first is the smaller of the two, the hyper-parameters move less than
+        # the re-training does, and that is the result -- not the winner.
+        spread = summary["mean_loss"].std(ddof=1)
+        within = results.groupby("config")["best_loss"].std(ddof=1).mean()
+        print(f"\nsd across configurations {spread:.5f}   "
+              f"mean sd across folds {within:.5f}   "
+              f"-> {'la griglia sposta meno del fold' if spread < within else 'la griglia sposta piu del fold'}")
+
+        # Epochs are counted per fold, which trains on (k-1)/k of the data;
+        # the refit trains on all of it, so the same epoch count is MORE
+        # optimisation. The faithful unit for Adam at a fixed learning rate is
+        # the step, so the count is converted through it.
+        fold_rows = int(round(float(summary.loc[int(summary.index[0]), "fold_rows"])))
+        spe_fold = steps_per_epoch(fold_rows, args.head_batch_size)
+        spe_full = steps_per_epoch(len(y), args.head_batch_size)
+        steps = epochs_cv * spe_fold
+        epochs_refit = max(1, int(round(steps / spe_full)))
+        flat = flatness(curves[int(summary.index[0])], epochs_cv)
+        best = {"config": config, "epochs_cv": epochs_cv,
+                "steps": steps, "epochs_refit": epochs_refit,
+                "batch_size": args.head_batch_size,
+                "fold_rows": fold_rows, "full_rows": int(len(y)),
+                "epoch_sd": float(summary.loc[int(summary.index[0]), "epoch_sd"]),
+                "flatness": flat}
+        best_path.write_text(json.dumps(best, indent=2), encoding="utf-8")
+        print(f"\nwinner: {config}")
+        print(f"  epoche mediane sui fold {epochs_cv} (sd {best['epoch_sd']:.1f}) "
+              f"-> {steps} passi -> {epochs_refit} epoche sul train intero")
+        print(f"  piattezza della curva a +-30%: z_lo {flat['z_lo']:+.2f}  "
+              f"z_hi {flat['z_hi']:+.2f}  (sotto 1 in modulo = il numero di "
+              f"epoche non conta)")
+        print(f"  best config written to {best_path}")
+
+    if args.stage == "grid":
+        return
+
+    if args.stage in ("all", "fit"):
+        best = json.loads(best_path.read_text(encoding="utf-8"))
+        print(f"\nrefit on all {len(y)} training queries, "
+              f"{best['epochs_refit']} epochs, no validation and no early "
+              f"stopping: the epoch count is a hyper-parameter the CV fixed, "
+              f"so the final state IS the model")
+        router.fit(X, y, ndcg, select=False,
+                   epochs=best["epochs_refit"], **best["config"])
+        router.save()
+
+    if args.stage in ("all", "calibrate"):
+        if args.stage == "calibrate":
+            router.classifier()          # reload the artifact fitted earlier
+        if eval_df is None:
+            print("no --dev: the threshold stays at the untuned operating point")
+            return
+        X_dev, y_dev, ndcg_dev = router.prepare(eval_df)
+        router.calibrate(X_dev, y_dev, ndcg_dev, args.tune_threshold)
+        router.save()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Train the frozen-embedder query router")
@@ -559,20 +900,45 @@ def main():
     parser.add_argument("--no-cache", action="store_true",
                         help="re-encode the queries instead of reusing the cached embeddings")
     parser.add_argument("--dev", default=None,
-                        help="labelled queries parquet to early-stop on (e.g. a sample of "
-                             "MS MARCO dev). Without it the head carves a slice out of the "
-                             "training set, which inherits any skew that set has")
+                        help="labelled queries parquet the decision threshold is "
+                             "tuned on -- and, under --protocol holdout with "
+                             "--select-fraction 0, early-stopped on as well")
+    parser.add_argument("--protocol", default="holdout", choices=PROTOCOLS,
+                        help="'holdout' holds one stratified slice of the training "
+                             "set out, selects the checkpoint on it and SHIPS that "
+                             "model. 'cv' runs a grid over k stratified folds, "
+                             "picks the configuration with the lowest mean fold "
+                             "loss, derives the number of optimiser steps from the "
+                             "fold curves, then refits on the WHOLE training set "
+                             "for that many steps with no validation at all. The "
+                             "two differ in which model ends up in the artifact, "
+                             "which is why they are two names and not a fold count")
+    parser.add_argument("--stage", default="all", choices=STAGES,
+                        help="which part of --protocol cv to run: 'grid' searches "
+                             "and writes the winner, 'fit' refits from it, "
+                             "'calibrate' reloads the artifact and only retunes the "
+                             "threshold. Ignored by --protocol holdout")
+    parser.add_argument("--folds", type=int, default=5,
+                        help="stratified folds of the training set for --protocol cv")
+    parser.add_argument("--grid", default=None,
+                        help="JSON object overriding DEFAULT_GRID, e.g. "
+                             "'{\"hidden_dim\": [64, 256], \"lr\": [1e-3]}'. Keys "
+                             "are head constructor arguments. Keep it small: the "
+                             "expected selection bias grows like sqrt(2 ln n) and "
+                             "already exceeds the real spread between "
+                             "configurations at four of them")
     # Head hyper-parameters. Defaults match TorchMLPHead's own, so leaving
     # them alone reproduces the previous behaviour exactly.
     parser.add_argument("--select-on", default="loss", choices=SELECT_ON,
                         help="what early stopping keeps: 'loss' the lowest validation "
                              "loss, 'ndcg' the highest mean nDCG@10 of the router on "
-                             "--dev (needs the ndcg columns), 'f1' the highest macro "
-                             "F1 -- which counts queries rather than weighting them by "
-                             "what the decision was worth, so it can prefer a router "
-                             "with a lower nDCG. Both maximised criteria are averaged "
-                             "over the last few validations to damp the maximum-over-"
-                             "the-run bias")
+                             "the validation split (needs the ndcg columns), 'f1' the "
+                             "highest macro F1 -- which counts queries rather than "
+                             "weighting them by what the decision was worth, so it "
+                             "can prefer a router with a lower nDCG. Both maximised "
+                             "criteria are averaged over the last few validations to "
+                             "damp the maximum-over-the-run bias. Under --protocol cv "
+                             "it applies to the folds; the refit selects nothing")
     parser.add_argument("--loss", default="bce", choices=LOSSES + REG_LOSSES,
                         help="classification heads: 'bce' treats every query alike; "
                              "'weighted' weights each one by |ndcg_bm25 - "
@@ -588,15 +954,15 @@ def main():
                              "linear. Lower = more robust to the qrel outliers; "
                              "ignored by every other loss")
     parser.add_argument("--select-fraction", type=float, default=0.0,
-                        help="hold this fraction of the TRAINING set out, stratified "
-                             "on the label, and select the checkpoint on it -- which "
-                             "leaves --dev to the threshold search alone, so the two "
-                             "fitted decisions are made on different queries. 0 keeps "
-                             "the older protocol, where --dev does both. Required by "
-                             "--head mlp-reg")
+                        help="--protocol holdout only: hold this fraction of the "
+                             "TRAINING set out, stratified on the label, and select "
+                             "the checkpoint on it -- which leaves --dev to the "
+                             "threshold search alone, so the two fitted decisions are "
+                             "made on different queries. 0 keeps the older protocol, "
+                             "where --dev does both. Required by --head mlp-reg")
     parser.add_argument("--seed", type=int, default=42,
-                        help="seed for the head's initialisation and for the "
-                             "--select-fraction draw")
+                        help="seed for the head's initialisation, for the "
+                             "--select-fraction draw and for the --folds split")
     parser.add_argument("--tune-threshold", default="none", choices=THRESHOLD_CRITERIA,
                         help="how the decision threshold on P(semantic) is chosen on "
                              "--dev, instead of the 0.5 that argmax implies: 'f1' "
@@ -637,6 +1003,8 @@ def main():
                         help="skip the diagnostics figure")
     args = parser.parse_args()
 
+    # The flag combination is checked BEFORE anything is read from disk: an
+    # impossible run should fail in milliseconds, not after a parquet load.
     if args.head in REG_HEADS:
         # "bce" is only the parser's default; for a regression head it means
         # "not specified", and the head's own default is mse.
@@ -645,10 +1013,11 @@ def main():
         elif args.loss not in REG_LOSSES:
             parser.error(f"--head {args.head} is a regressor on the gap and takes "
                          f"--loss {' / '.join(REG_LOSSES)}, not {args.loss!r}")
-        if args.select_fraction <= 0:
-            parser.error(f"--head {args.head} needs --select-fraction > 0: its loss "
-                         "has to be watched on a split, and that split must not be "
-                         "--dev, which the threshold is tuned on")
+        if args.protocol == "holdout" and args.select_fraction <= 0:
+            parser.error(f"--head {args.head} needs --select-fraction > 0 under "
+                         "--protocol holdout: its loss has to be watched on a "
+                         "split, and that split must not be --dev, which the "
+                         "threshold is tuned on")
     else:
         if args.loss in REG_LOSSES:
             parser.error(f"--loss {args.loss} is a regression objective; it goes with "
@@ -659,13 +1028,31 @@ def main():
                          "weighting hook here")
     if not 0.0 <= args.select_fraction < 1.0:
         parser.error("--select-fraction must be in [0, 1)")
+    if args.protocol == "cv":
+        if args.head not in TORCH_HEADS:
+            parser.error(f"--protocol cv needs a head with a training loop "
+                         f"({' / '.join(TORCH_HEADS)}); the linear probe has no "
+                         "loss curve to cross-validate")
+        if args.folds < 2:
+            parser.error("--folds must be at least 2; one fold is the holdout "
+                         "protocol, and that is --protocol holdout")
+        if args.select_fraction > 0:
+            parser.error("--select-fraction belongs to --protocol holdout: under "
+                         "cv the held-out data is the folds, and the model that "
+                         "ships is refitted on all of the training set")
+        if args.grid:
+            try:
+                json.loads(args.grid)
+            except json.JSONDecodeError as exc:
+                parser.error(f"--grid is not valid JSON: {exc}")
 
     train_df = pd.read_parquet(args.train)
     print(f"training on {len(train_df)} queries from {args.train}")
     eval_df = pd.read_parquet(args.dev) if args.dev else None
     if eval_df is not None:
         print(f"{len(eval_df)} dev queries from {args.dev}"
-              + (" (threshold only)" if args.select_fraction > 0
+              + (" (threshold only)"
+                 if args.protocol == "cv" or args.select_fraction > 0
                  else " (early stopping and threshold)"))
 
     head_params = dict(epochs=args.epochs, batch_size=args.head_batch_size, lr=args.lr,
@@ -694,9 +1081,13 @@ def main():
     # silence whenever the two files happened to have the same length.
     cache = None if args.no_cache else str(
         EMBEDDINGS_DIR / f"query_emb_{args.encoder}_{Path(args.train).stem}.npy")
-    router.train(train_df, cache_path=cache, eval_df=eval_df,
-                 threshold_criterion=args.tune_threshold,
-                 select_fraction=args.select_fraction, seed=args.seed)
+
+    if args.protocol == "holdout":
+        router.train(train_df, cache_path=cache, eval_df=eval_df,
+                     threshold_criterion=args.tune_threshold,
+                     select_fraction=args.select_fraction, seed=args.seed)
+    else:
+        run_cv(router, train_df, eval_df, args, cache_path=cache)
 
 
 if __name__ == "__main__":
