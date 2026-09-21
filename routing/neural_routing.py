@@ -20,7 +20,7 @@ from data.feature_groups import ID2LABEL, encode_labels
 # instead of __main__.TorchMLPHead, which only this script could reload.
 from routing.heads import (LOSSES, REG_LOSSES, SELECT_ON, TorchMLPHead,
                            TorchMLPRegressor, TorchRBFHead, macro_f1,
-                           router_ndcg)
+                           plot_diagnostics, router_ndcg)
 
 # Two training protocols, kept explicit rather than folded into one flag.
 # They differ in WHICH MODEL ENDS UP IN THE ARTIFACT, which is not something a
@@ -31,23 +31,31 @@ from routing.heads import (LOSSES, REG_LOSSES, SELECT_ON, TorchMLPHead,
 #              IS the model that ships. The shipped model saw 90% of the data
 #              and its epoch count was chosen on data it never trained on.
 #
-#   cv      -- k stratified folds fit k models, used ONLY to estimate two
-#              things: which hyper-parameter configuration is best, and how
-#              many optimiser steps it takes. Those k models are then thrown
-#              away and a fresh one is fitted on 100% of the training set for
-#              exactly that many steps, with no validation and no early
-#              stopping -- because the epoch count has become a
-#              hyper-parameter and the CV has already chosen it.
+#   cv      -- a grid over k stratified folds. Every configuration is
+#              trained once per fold, for the same number of epochs with no
+#              early stopping, and each fold's model is kept at the checkpoint
+#              where ITS eval loss was lowest. The configuration with the
+#              lowest mean of those k minima wins, and of its k models the one
+#              whose loss is the MEDIAN ships -- no refit. The shipped model
+#              saw (k-1)/k of the training set and was trained exactly as it
+#              was during the search, so what was measured is what ships.
+#
+#              Median, not minimum: the k losses are measured on k DIFFERENT
+#              eval folds, so the lowest one rewards the fold whose queries
+#              happened to be easiest as much as the model. The median is the
+#              configuration's typical model, and carries neither that luck
+#              nor the other extreme's.
 #
 # Both end the same way: the threshold is tuned on --dev, which neither
 # protocol touches before that point.
 PROTOCOLS = ("holdout", "cv")
 
 # The cv protocol in stages, so the expensive one is not repeated to redo a
-# cheap one. The grid writes its table and its winner to disk; the fit reads
-# the winner; the calibration reloads the artifact. Retuning a threshold with
-# a different criterion costs seconds instead of k x |grid| trainings.
-STAGES = ("all", "grid", "fit", "calibrate")
+# cheap one. The grid trains, selects and SAVES the shipped model with the
+# untuned operating point; the calibration reloads that artifact and only
+# moves the threshold. Retuning with a different criterion costs seconds
+# instead of k x |grid| trainings.
+STAGES = ("all", "grid", "calibrate")
 
 # The default search space. Deliberately small: with k folds the standard
 # error of a configuration's mean is around 0.0015 in dev-nDCG terms against a
@@ -61,8 +69,8 @@ STAGES = ("all", "grid", "fit", "calibrate")
 # parameters on ~2300 queries whose target is 40-45% measurement noise, so
 # what matters is how hard the model is constrained. Learning rate is here as
 # optimisation hygiene; batch size is not an axis at all, being mostly the
-# learning rate in disguise, and the epoch count is not one either -- the CV
-# derives it per configuration from the loss curves.
+# learning rate in disguise, and the epoch count is not one either -- every
+# fold keeps its own best checkpoint along a curve of fixed length.
 DEFAULT_GRID = {
     "hidden_dim": [32, 128, 256],
     "dropout": [0.1, 0.4],
@@ -279,11 +287,6 @@ def stratified_folds(labels, n_splits=5, seed=42):
     return [(tr, ev) for tr, ev in skf.split(np.zeros(len(labels)), labels)]
 
 
-def steps_per_epoch(n_rows, batch_size):
-    """Optimiser steps in one epoch, matching the heads' own batching loop."""
-    return max(1, math.ceil(n_rows / max(batch_size, 1)))
-
-
 def expand_grid(grid):
     """The cartesian product of a {name: [values]} dict, as a list of dicts."""
     keys = sorted(grid)
@@ -296,8 +299,10 @@ def cross_validate(fit_fold, folds, verbose=True):
     Fit one model per fold and summarise each run by the MINIMUM of its
     validation loss curve and the epoch that reached it.
 
-    :param fit_fold: (fold) -> the head's `history_` dict.
-    :returns: a DataFrame with one row per fold.
+    :param fit_fold: (fold) -> (fitted head, its `history_` dict). The head
+        comes back at its best checkpoint, which is the model that may ship.
+    :returns: (DataFrame with one row per fold, per-fold loss curves, the k
+        fitted heads).
 
     A note on what the minimum is worth. It is a minimum over ~epochs draws of
     a noisy curve, so it is biased downward, and averaging k of them does not
@@ -307,47 +312,53 @@ def cross_validate(fit_fold, folds, verbose=True):
     count: otherwise it would systematically prefer whichever configuration
     happened to run longer.
     """
-    rows = []
-    curves = []
+    rows, curves, heads = [], [], []
     for i, fold in enumerate(folds):
-        history = fit_fold(fold)
+        head, history = fit_fold(fold)
         losses = np.asarray(history["val_loss"], dtype=float)
         best = int(np.nanargmin(losses))
         curves.append(losses)
+        heads.append(head)
         rows.append({"fold": i, "best_loss": float(losses[best]),
                      "best_epoch": int(history["x"][best]),
                      "n_train": len(fold[0]), "epochs_run": len(history["x"])})
         if verbose:
             print(f"    fold {i}: best {losses[best]:.5f} @ epoch "
                   f"{history['x'][best]}", flush=True)
-    return pd.DataFrame(rows), curves
+    return pd.DataFrame(rows), curves, heads
 
 
 def grid_search(configs, fit_fold_for, folds, verbose=True):
     """
     cross_validate every configuration.
 
-    :param fit_fold_for: (config, fold) -> the head's `history_` dict.
+    :param fit_fold_for: (config, fold) -> (fitted head, its history).
     :returns: (DataFrame with one row per (config, fold), {config index:
-        [per-fold loss curves]}).
+        [per-fold loss curves]}, {config index: [per-fold heads]}).
+
+    Every configuration's heads are kept until the winner is known. They are
+    small -- a few hundred thousand floats each -- and keeping them is what
+    lets the shipped model be the one that was actually measured, instead of
+    a re-training of it that would be a different draw.
     """
-    frames, curves = [], {}
+    frames, curves, heads = [], {}, {}
     for j, config in enumerate(configs):
         if verbose:
             pretty = "  ".join(f"{k}={v}" for k, v in sorted(config.items()))
             print(f"  [{j + 1}/{len(configs)}] {pretty}", flush=True)
-        df, folds_curves = cross_validate(
+        df, folds_curves, folds_heads = cross_validate(
             lambda fold, c=config: fit_fold_for(c, fold), folds, verbose)
         for key, value in config.items():
             df[key] = value
         df["config"] = j
         frames.append(df)
         curves[j] = folds_curves
+        heads[j] = folds_heads
         if verbose:
             print(f"      mean {df.best_loss.mean():.5f} "
                   f"(sd {df.best_loss.std(ddof=1):.5f})  "
                   f"median epoch {int(df.best_epoch.median())}", flush=True)
-    return pd.concat(frames, ignore_index=True), curves
+    return pd.concat(frames, ignore_index=True), curves, heads
 
 
 def select_config(results, configs):
@@ -358,13 +369,12 @@ def select_config(results, configs):
     :param configs: the list that was searched, in the order grid_search saw
         it -- the winner is returned from it verbatim, so its values keep the
         types they were written with.
+    :returns: (index of the winner, its config, the per-configuration summary)
 
-    The epoch count comes back as the MEDIAN of the k arg-minima, not the
-    mean: each is the minimum of a noisy curve, and one unlucky fold drags an
-    average. Look at `epoch_sd` before believing it -- if the k arg-minima
-    disagree wildly the loss curve is flat, the epoch count is not a real
-    hyper-parameter, and the honest thing is to say so rather than to report a
-    median of noise.
+    `median_epoch` and `epoch_sd` in the summary are descriptive: no model is
+    refitted, so no epoch count is carried forward. They still say something
+    worth reporting -- if the k arg-minima disagree wildly the loss curve is
+    flat, and where each fold stopped improving was decided by noise.
     """
     summary = (results.groupby("config")
                .agg(mean_loss=("best_loss", "mean"),
@@ -376,35 +386,22 @@ def select_config(results, configs):
     best = int(summary.index[0])
     # Taken from the list that was searched, not rebuilt from the DataFrame:
     # a frame holding both ints and floats upcasts the lot, and a hidden_dim
-    # that comes back as 256.0 is a TypeError inside torch.nn.Linear at refit
-    # time -- long after the grid that would have to be repeated.
+    # that comes back as 256.0 is a TypeError inside torch.nn.Linear.
     config = dict(configs[best])
-    epochs = int(round(float(summary.loc[best, "median_epoch"])))
-    return config, epochs, summary
+    return best, config, summary
 
 
-def flatness(curves, epoch, span=0.3):
+def median_fold(results, config_index):
     """
-    Is the mean CV loss curve flat around `epoch`?
+    The fold whose best eval loss is the median among the winner's k folds.
 
-    Compares the mean loss at epoch +- span against the mean at epoch, in
-    units of the standard error across folds. Under 1 the refit is insensitive
-    to the exact epoch count -- which also settles whether the epochs/steps
-    conversion below matters at all -- and that is worth one line in the
-    write-up rather than a silent assumption.
+    With an even k there is no single median; the lower of the two middle
+    values is taken, i.e. the better of the two typical models. Ties are
+    broken by fold index so the choice is deterministic.
     """
-    M = np.vstack([c[:min(len(c) for c in curves)] for c in curves])
-    mean, n_epochs = M.mean(axis=0), M.shape[1]
-    se = M.std(axis=0, ddof=1) / math.sqrt(M.shape[0])
-    i = min(max(epoch - 1, 0), n_epochs - 1)
-    lo = min(max(int(round(epoch * (1 - span))) - 1, 0), n_epochs - 1)
-    hi = min(max(int(round(epoch * (1 + span))) - 1, 0), n_epochs - 1)
-    ref = se[i] if se[i] > 0 else float("nan")
-    return {"loss_at": float(mean[i]),
-            "loss_lo": float(mean[lo]), "loss_hi": float(mean[hi]),
-            "se_at": float(se[i]),
-            "z_lo": float((mean[lo] - mean[i]) / ref),
-            "z_hi": float((mean[hi] - mean[i]) / ref)}
+    rows = results[results["config"] == config_index]
+    ordered = rows.sort_values(["best_loss", "fold"], kind="mergesort")
+    return int(ordered["fold"].iloc[(len(ordered) - 1) // 2])
 
 
 def stratified_split(labels, fraction, seed=42):
@@ -582,16 +579,27 @@ class NeuralRouter:
         return self.head
 
     def fit_fold(self, X, y, ndcg, fold, **overrides):
-        """One fold of a cross-validation: fit on its training indices,
-        validate on its eval indices, return the loss history. The head itself
-        is discarded -- only the curve is wanted."""
+        """
+        One fold of a cross-validation: fit on its training indices, validate
+        on its eval indices, return (head, loss history).
+
+        The head comes back at the checkpoint where its eval loss was lowest
+        (select=True), but the run is NOT stopped early: patience is set to
+        the epoch count, so every configuration of the grid traces a curve of
+        the same length and takes the same number of draws of its minimum.
+        With early stopping on, configurations that improve for longer get
+        more draws, their minima are biased further down, and the grid ends up
+        preferring whoever ran longest.
+        """
         tr, ev = fold
+        epochs = overrides.get("epochs", self.head_params.get("epochs", 100))
+        overrides = {**overrides, "patience": epochs}
         head = self._fit_head(
             X[tr], y[tr], None if ndcg is None else tuple(a[tr] for a in ndcg),
             eval_set=(X[ev], y[ev]),
             eval_ndcg=None if ndcg is None else tuple(a[ev] for a in ndcg),
             select=True, verbose=False, plot_path=None, **overrides)
-        return head.history_
+        return head, head.history_
 
     def calibrate(self, X_dev, y_dev, ndcg_dev=None, criterion="none"):
         """
@@ -788,11 +796,13 @@ class NeuralRouter:
 
 def run_cv(router, train_df, eval_df, args, cache_path=None):
     """
-    The cv protocol, in stages: grid -> refit -> calibrate.
+    The cv protocol, in stages: grid (train, select, save) -> calibrate.
 
-    The grid writes its full table and its winner next to the artifact, and
-    the later stages read them back, so `--stage calibrate` retunes a
-    threshold in seconds instead of repeating k x |grid| trainings.
+    No refit: the model that ships is the median-loss fold model of the
+    winning configuration, exactly as it was trained and measured during the
+    search. The grid saves it with the untuned operating point; the
+    calibration reloads it and only moves the threshold, so `--stage
+    calibrate` retunes in seconds instead of repeating k x |grid| trainings.
     """
     stem = Path(router.model_dir).stem
     GRIDS_DIR.mkdir(parents=True, exist_ok=True)
@@ -806,14 +816,14 @@ def run_cv(router, train_df, eval_df, args, cache_path=None):
         configs = expand_grid(grid)
         folds = stratified_folds(y, args.folds, args.seed)
         print(f"grid: {len(configs)} configurations x {args.folds} folds = "
-              f"{len(configs) * args.folds} trainings, early stopping off, "
-              f"{args.epochs} epochs each")
-        results, curves = grid_search(
+              f"{len(configs) * args.folds} trainings, {args.epochs} epochs each, "
+              f"no early stopping, each fold kept at its best checkpoint")
+        results, curves, heads = grid_search(
             configs,
             lambda config, fold: router.fit_fold(X, y, ndcg, fold, **config),
             folds)
         results.to_csv(grid_path, index=False)
-        config, epochs_cv, summary = select_config(results, configs)
+        best, config, summary = select_config(results, configs)
         print(f"\ngrid written to {grid_path}")
         print(summary.to_string(float_format=lambda v: f"{v:.5f}"))
         # The spread across the grid against the spread across folds: if the
@@ -825,47 +835,58 @@ def run_cv(router, train_df, eval_df, args, cache_path=None):
               f"mean sd across folds {within:.5f}   "
               f"-> {'la griglia sposta meno del fold' if spread < within else 'la griglia sposta piu del fold'}")
 
-        # Epochs are counted per fold, which trains on (k-1)/k of the data;
-        # the refit trains on all of it, so the same epoch count is MORE
-        # optimisation. The faithful unit for Adam at a fixed learning rate is
-        # the step, so the count is converted through it.
-        fold_rows = int(round(float(summary.loc[int(summary.index[0]), "fold_rows"])))
-        spe_fold = steps_per_epoch(fold_rows, args.head_batch_size)
-        spe_full = steps_per_epoch(len(y), args.head_batch_size)
-        steps = epochs_cv * spe_fold
-        epochs_refit = max(1, int(round(steps / spe_full)))
-        flat = flatness(curves[int(summary.index[0])], epochs_cv)
-        best = {"config": config, "epochs_cv": epochs_cv,
-                "steps": steps, "epochs_refit": epochs_refit,
-                "batch_size": args.head_batch_size,
-                "fold_rows": fold_rows, "full_rows": int(len(y)),
-                "epoch_sd": float(summary.loc[int(summary.index[0]), "epoch_sd"]),
-                "flatness": flat}
-        best_path.write_text(json.dumps(best, indent=2), encoding="utf-8")
+        fold = median_fold(results, best)
+        rows = results[results["config"] == best].sort_values("fold")
         print(f"\nwinner: {config}")
-        print(f"  epoche mediane sui fold {epochs_cv} (sd {best['epoch_sd']:.1f}) "
-              f"-> {steps} passi -> {epochs_refit} epoche sul train intero")
-        print(f"  piattezza della curva a +-30%: z_lo {flat['z_lo']:+.2f}  "
-              f"z_hi {flat['z_hi']:+.2f}  (sotto 1 in modulo = il numero di "
-              f"epoche non conta)")
-        print(f"  best config written to {best_path}")
+        for _, r in rows.iterrows():
+            mark = "  <- mediana, spedito" if int(r.fold) == fold else ""
+            print(f"  fold {int(r.fold)}: loss {r.best_loss:.5f} @ epoch "
+                  f"{int(r.best_epoch)}{mark}")
+        print(f"  epoche migliori sui fold: mediana {int(rows.best_epoch.median())}, "
+              f"sd {rows.best_epoch.std(ddof=1):.1f}")
+
+        router.head = heads[best][fold]
+        router._set_threshold(DEFAULT_THRESHOLD)
+
+        # The training figure for the model that actually ships, on its own
+        # fold: the same four panels the holdout protocol draws, with "dev"
+        # meaning this fold's eval side.
+        plot_path = router.head_params.get("plot_path")
+        if plot_path:
+            tr, ev = folds[fold]
+            head = router.head
+            y_label = ("cross-entropy" if not isinstance(head, TorchMLPRegressor)
+                       else ("MSE" if head.loss == "mse" else "Huber"))
+            try:
+                plot_diagnostics(
+                    head.history_,
+                    train=(y[tr], head.predict_proba(X[tr])[:, 1]),
+                    val=(y[ev], head.predict_proba(X[ev])[:, 1]),
+                    path=plot_path, y_label=y_label,
+                    title=f"{head._plot_title()}  fold {fold} (mediana di {args.folds})")
+            except Exception as exc:
+                # A failed figure must not lose the model the grid just paid for.
+                print(f"  diagnostics figure failed: {type(exc).__name__}: {exc}")
+
+        chosen = rows[rows["fold"] == fold].iloc[0]
+        record = {"config": config, "config_index": best, "fold": fold,
+                  "fold_losses": [float(v) for v in rows.best_loss],
+                  "fold_best_epochs": [int(v) for v in rows.best_epoch],
+                  "chosen_loss": float(chosen.best_loss),
+                  "chosen_best_epoch": int(chosen.best_epoch),
+                  "epochs": args.epochs, "batch_size": args.head_batch_size,
+                  "fold_train_rows": int(chosen.n_train),
+                  "train_rows": int(len(y))}
+        best_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+        print(f"  selection written to {best_path}")
+        router.save()
 
     if args.stage == "grid":
         return
 
-    if args.stage in ("all", "fit"):
-        best = json.loads(best_path.read_text(encoding="utf-8"))
-        print(f"\nrefit on all {len(y)} training queries, "
-              f"{best['epochs_refit']} epochs, no validation and no early "
-              f"stopping: the epoch count is a hyper-parameter the CV fixed, "
-              f"so the final state IS the model")
-        router.fit(X, y, ndcg, select=False,
-                   epochs=best["epochs_refit"], **best["config"])
-        router.save()
-
     if args.stage in ("all", "calibrate"):
         if args.stage == "calibrate":
-            router.classifier()          # reload the artifact fitted earlier
+            router.classifier()          # reload the model the grid saved
         if eval_df is None:
             print("no --dev: the threshold stays at the untuned operating point")
             return
@@ -906,18 +927,17 @@ def main():
     parser.add_argument("--protocol", default="holdout", choices=PROTOCOLS,
                         help="'holdout' holds one stratified slice of the training "
                              "set out, selects the checkpoint on it and SHIPS that "
-                             "model. 'cv' runs a grid over k stratified folds, "
-                             "picks the configuration with the lowest mean fold "
-                             "loss, derives the number of optimiser steps from the "
-                             "fold curves, then refits on the WHOLE training set "
-                             "for that many steps with no validation at all. The "
-                             "two differ in which model ends up in the artifact, "
-                             "which is why they are two names and not a fold count")
+                             "model. 'cv' runs a grid over k stratified folds with "
+                             "no early stopping, picks the configuration with the "
+                             "lowest mean of the per-fold best eval losses, and "
+                             "ships ITS MEDIAN-LOSS FOLD MODEL as trained -- no "
+                             "refit. Both then tune the threshold on --dev")
     parser.add_argument("--stage", default="all", choices=STAGES,
-                        help="which part of --protocol cv to run: 'grid' searches "
-                             "and writes the winner, 'fit' refits from it, "
-                             "'calibrate' reloads the artifact and only retunes the "
-                             "threshold. Ignored by --protocol holdout")
+                        help="which part of --protocol cv to run: 'grid' trains, "
+                             "selects and saves the model with the untuned operating "
+                             "point; 'calibrate' reloads that artifact and only "
+                             "retunes the threshold on --dev. Ignored by --protocol "
+                             "holdout")
     parser.add_argument("--folds", type=int, default=5,
                         help="stratified folds of the training set for --protocol cv")
     parser.add_argument("--grid", default=None,
@@ -938,7 +958,8 @@ def main():
                              "can prefer a router with a lower nDCG. Both maximised "
                              "criteria are averaged over the last few validations to "
                              "damp the maximum-over-the-run bias. Under --protocol cv "
-                             "it applies to the folds; the refit selects nothing")
+                             "it is the checkpoint kept in each fold; the choice of "
+                             "configuration is always on the mean fold loss")
     parser.add_argument("--loss", default="bce", choices=LOSSES + REG_LOSSES,
                         help="classification heads: 'bce' treats every query alike; "
                              "'weighted' weights each one by |ndcg_bm25 - "
@@ -1039,7 +1060,7 @@ def main():
         if args.select_fraction > 0:
             parser.error("--select-fraction belongs to --protocol holdout: under "
                          "cv the held-out data is the folds, and the model that "
-                         "ships is refitted on all of the training set")
+                         "ships is the winner's median-loss fold model")
         if args.grid:
             try:
                 json.loads(args.grid)

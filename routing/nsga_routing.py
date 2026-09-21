@@ -60,6 +60,7 @@ Usage:
     python -m routing.nsga_routing --dev ... --shuffle-labels   # il controllo
 """
 import argparse
+import hashlib
 import math
 import os
 import sys
@@ -154,15 +155,37 @@ class NsgaRouter:
         return self._embedder
 
     def embed(self, queries, cache_path=None):
+        """
+        Encode the queries, reusing `cache_path` only if it provably holds
+        THESE queries.
+
+        The cache is keyed on the encoder and the parquet's file name, not on
+        its contents, and the parquet gets regenerated in place (the epsilon
+        filter on and off). A cache written for one version and read for the
+        other returns embeddings of the wrong queries: with a different row
+        count it crashes later with a length mismatch, with the same row count
+        it misaligns every query with another one's embedding and says
+        nothing. Both are checked here -- the row count always, the content
+        through a fingerprint written next to the array -- and a stale cache is
+        re-encoded and overwritten rather than trusted.
+        """
+        queries = [str(q) for q in queries]
         if cache_path and os.path.exists(cache_path):
-            return np.load(cache_path)
-        texts = [self.prefix + str(q) for q in queries]
+            emb = np.load(cache_path)
+            stale = _stale_cache_reason(emb, queries, cache_path)
+            if stale is None:
+                return emb
+            print(f"cache degli embedding {cache_path} ignorata: {stale}; "
+                  f"ricodifico e la sovrascrivo")
+        texts = [self.prefix + q for q in queries]
         emb = self.embedder.encode(texts, batch_size=self.batch_size,
                                    normalize_embeddings=self.normalize,
                                    show_progress_bar=True)
         if cache_path:
             Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
             np.save(cache_path, emb)
+            _fingerprint_path(cache_path).write_text(_fingerprint(queries),
+                                                    encoding="utf-8")
         return emb
 
     # --- the pieces of a run ----------------------------------------------
@@ -290,6 +313,33 @@ class NsgaRouter:
         return pt.apply.generic(
             lambda df: df.assign(route=self.route_batch(df["query"].tolist()))
         )
+
+
+def _fingerprint(queries):
+    """SHA-1 of the query texts in order: changes if any query, or the order,
+    does."""
+    return hashlib.sha1("\n".join(queries).encode("utf-8")).hexdigest()
+
+
+def _fingerprint_path(cache_path):
+    return Path(str(cache_path) + ".sha1")
+
+
+def _stale_cache_reason(emb, queries, cache_path):
+    """
+    Why a cached array does not belong to these queries, or None if it does.
+
+    The row count is checked unconditionally. The fingerprint only when its
+    sidecar exists: routing/neural_routing.py writes the same cache path
+    without one, and a cache it produced for the right queries should still be
+    reused rather than re-encoded on principle.
+    """
+    if len(emb) != len(queries):
+        return f"{len(emb)} righe per {len(queries)} query"
+    fp = _fingerprint_path(cache_path)
+    if fp.exists() and fp.read_text(encoding="utf-8").strip() != _fingerprint(queries):
+        return "stesso numero di righe ma query diverse"
+    return None
 
 
 def selection_bias(n_evals, sd=0.0034):
