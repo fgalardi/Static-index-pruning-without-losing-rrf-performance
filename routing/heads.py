@@ -918,3 +918,52 @@ class TorchMLPRegressor(TorchMLPHead):
         gap = self.predict_gap(X)
         p_bm25 = 1.0 / (1.0 + np.exp(-gap / self.gap_scale))
         return np.column_stack([p_bm25, 1.0 - p_bm25])
+
+
+class LogisticRoutingHead:
+    """
+    The artifact: PCA (or identity) plus a linear decision rule, with the
+    scikit-learn surface the rest of the repo expects from a head.
+
+    Self-contained on purpose -- the projection travels inside the pickle, so
+    reloading the head needs neither the training embeddings nor the run that
+    produced it.
+
+    It lives HERE and not in routing/nsga_routing.py for the reason in this
+    module's docstring. The training script is run with
+    `python -m routing.nsga_routing`, which names that module __main__, so a
+    class defined there is pickled as __main__.LogisticRoutingHead -- and the
+    evaluator, itself running as __main__, then fails to find it. That is not
+    hypothetical: it is how the first artifact of this head was written.
+
+    `decision_threshold_` is 0.5 and stays there: for a linear rule the
+    intercept IS the threshold, and NSGA-II set it. The attribute exists only
+    so the one the other routers read off a head is not missing here.
+    """
+
+    def __init__(self, w, b, pca=None):
+        self.w = np.asarray(w, dtype=np.float64)
+        self.b = float(b)
+        self.pca = pca
+        self.classes_ = np.array([0, 1])
+        self.decision_threshold_ = 0.5
+
+    def project(self, X):
+        X = np.asarray(X, dtype=np.float64)
+        return X if self.pca is None else self.pca.transform(X)
+
+    def decision_score(self, X):
+        """w . z + b. Positive means semantic, which is class 1."""
+        return self.project(X) @ self.w + self.b
+
+    def predict_proba(self, X):
+        """(n, 2) = [P(bm25), P(semantic)], the shape the evaluator and the
+        ensemble routers expect. A logistic probability, since the rule is a
+        logistic one -- but calibrated by nothing: NSGA-II optimised the
+        decisions, not the likelihood, so read the ORDER and the sign, never
+        the value."""
+        p_sem = 1.0 / (1.0 + np.exp(-np.clip(self.decision_score(X), -30, 30)))
+        return np.column_stack([1.0 - p_sem, p_sem])
+
+    def predict(self, X):
+        return np.where(self.decision_score(X) >= 0, 1, 0)

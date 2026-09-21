@@ -84,6 +84,9 @@ from data.feature_groups import ID2LABEL, encode_labels
 # fourth decimal from what the evaluator reports would make this router
 # incomparable with the others, which is the only reason it exists.
 from routing.heads import macro_f1, router_ndcg
+# In heads.py, not here, so pickle records it under an importable path: see
+# its docstring for the __main__ trap this file walked into.
+from routing.heads import LogisticRoutingHead
 from routing.neural_routing import EMBEDDERS, stratified_folds
 
 HEADS_DIR = Path("./artifacts/heads")
@@ -109,50 +112,6 @@ SELECT = ("ndcg", "f1", "knee")
 # convergence curve: if it keeps climbing smoothly to the last generation,
 # with a signal as weak as this one, the search is most likely climbing noise.
 HV_REF = np.array([0.0, 0.0])
-
-
-class LogisticRoutingHead:
-    """
-    The artifact: PCA (or identity) plus a linear decision rule, with the
-    scikit-learn surface the rest of the repo expects from a head.
-
-    Self-contained on purpose -- the projection travels inside the pickle, so
-    reloading the head needs neither the training embeddings nor the run that
-    produced it. Defined at module level so pickle records it as
-    routing.nsga_routing.LogisticRoutingHead and every entry point can reload
-    it, the same reason routing/heads.py exists.
-
-    `decision_threshold_` is 0.5 and stays there: for a linear rule the
-    intercept IS the threshold, and NSGA-II set it. The attribute exists only
-    so the one the other routers read off a head is not missing here.
-    """
-
-    def __init__(self, w, b, pca=None):
-        self.w = np.asarray(w, dtype=np.float64)
-        self.b = float(b)
-        self.pca = pca
-        self.classes_ = np.array([0, 1])
-        self.decision_threshold_ = 0.5
-
-    def project(self, X):
-        X = np.asarray(X, dtype=np.float64)
-        return X if self.pca is None else self.pca.transform(X)
-
-    def decision_score(self, X):
-        """w . z + b. Positive means semantic, which is class 1."""
-        return self.project(X) @ self.w + self.b
-
-    def predict_proba(self, X):
-        """(n, 2) = [P(bm25), P(semantic)], the shape the evaluator and the
-        ensemble routers expect. A logistic probability, since the rule is a
-        logistic one -- but calibrated by nothing: NSGA-II optimised the
-        decisions, not the likelihood, so read the ORDER and the sign, never
-        the value."""
-        p_sem = 1.0 / (1.0 + np.exp(-np.clip(self.decision_score(X), -30, 30)))
-        return np.column_stack([1.0 - p_sem, p_sem])
-
-    def predict(self, X):
-        return np.where(self.decision_score(X) >= 0, 1, 0)
 
 
 class NsgaRouter:
