@@ -28,4 +28,5 @@ labeled_queries_dl19.parquet
 features.parquet
 tas-b
 data/beir_datasets
+index_pisa
 

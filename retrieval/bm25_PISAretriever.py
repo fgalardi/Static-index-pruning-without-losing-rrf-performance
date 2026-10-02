@@ -4,7 +4,7 @@ import pyterrier_pisa
 import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from data.dataset_loader import load_nfcorpus_corpus
+from data.dataset_loader import load_msmarco_corpus
 
 # PISA tokenizza da se' sia i documenti in indicizzazione sia le query in
 # retrieval, con lo stesso tokenizer + stemmer + stopword salvati nella
