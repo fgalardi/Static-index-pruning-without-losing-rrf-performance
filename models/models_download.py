@@ -1,4 +1,4 @@
-from transformers import AutoTokenizer, AutoModelForCausalLM, AutoModelForSeq2SeqLM, AutoModelForSequenceClassification
+from transformers import AutoModel, AutoTokenizer, AutoModelForCausalLM, AutoModelForSeq2SeqLM, AutoModelForSequenceClassification
 from sentence_transformers import SentenceTransformer
 from huggingface_hub import snapshot_download
 
@@ -12,6 +12,15 @@ AutoModelForCausalLM.from_pretrained(
     "openai-community/gpt2"
 ).save_pretrained("./gpt2")
 
+
+
+AutoTokenizer.from_pretrained(
+    "sebastian-hofstaetter/distilbert-dot-tas_b-b256-msmarco"
+).save_pretrained("./tas-b")
+
+AutoModel.from_pretrained(
+    "sebastian-hofstaetter/distilbert-dot-tas_b-b256-msmarco"
+).save_pretrained("./tas-b")
 
 
 
