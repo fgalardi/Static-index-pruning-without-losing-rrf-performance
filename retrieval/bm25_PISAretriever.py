@@ -5,6 +5,7 @@ import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from data.dataset_loader import load_msmarco_corpus
+from pruning.qualt5_pruning import documents_to_keep
 
 # PISA tokenizza da se' sia i documenti in indicizzazione sia le query in
 # retrieval, con lo stesso tokenizer + stemmer + stopword salvati nella
@@ -42,9 +43,9 @@ class BM25Retriever:
 
 
 def main():
-    bm25 = BM25Retriever()
+    bm25 = BM25Retriever("index_pisa_qt5_30")
     corpus = load_msmarco_corpus("/data/collections/MSMARCO/passage/collection.tsv")
-    bm25.build_index(corpus)
+    bm25.build_index(corpus,kept_docnos=documents_to_keep(0.30))
 
 if __name__ == "__main__":
     main()
