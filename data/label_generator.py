@@ -34,7 +34,7 @@ def generate_labels(queries_df, qrels_df, epsilon, bm25=None, biencoder=None):
     # -- so training on them would just be fitting noise.
     gap = aggregate["ndcg_bm25"] - aggregate["ndcg_semantic"]
     decided = aggregate[gap.abs() > epsilon].copy()
-    decided["label"] = (decided["ndcg_bm25"] > decided["ndcg_semantic"]).map({
+    decided["label"] = (decided["ndcg_bm25"] >= decided["ndcg_semantic"]).map({
         True: "bm25",
         False: "semantic"
     })

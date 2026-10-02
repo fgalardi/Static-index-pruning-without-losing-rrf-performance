@@ -43,7 +43,7 @@ class BM25Retriever:
 
 def main():
     bm25 = BM25Retriever()
-    corpus = load_nfcorpus_corpus()
+    corpus = load_msmarco_corpus("/data/collections/MSMARCO/passage/collection.tsv")
     bm25.build_index(corpus)
 
 if __name__ == "__main__":

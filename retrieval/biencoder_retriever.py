@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from data.dataset_loader import load_nfcorpus_corpus
+from data.dataset_loader import load_nfcorpus_corpus, load_msmarco_corpus
 
 
 class BiEncoderRetriever:
@@ -53,7 +53,7 @@ class BiEncoderRetriever:
 
 def main():
     biencoder = BiEncoderRetriever()
-    corpus = load_nfcorpus_corpus()
+    corpus = load_msmarco_corpus("/data/collections/MSMARCO/passage/collection.tsv")
     biencoder.build_index(corpus)
 
 if __name__ == "__main__":

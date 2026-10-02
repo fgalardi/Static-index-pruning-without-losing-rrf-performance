@@ -19,7 +19,8 @@ AutoTokenizer.from_pretrained(
 ).save_pretrained("./tas-b")
 
 AutoModel.from_pretrained(
-    "sebastian-hofstaetter/distilbert-dot-tas_b-b256-msmarco"
+    "sebastian-hofstaetter/distilbert-dot-tas_b-b256-msmarco",
+    revision="refs/pr/1"
 ).save_pretrained("./tas-b")
 
 
