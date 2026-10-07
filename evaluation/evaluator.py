@@ -10,6 +10,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from retrieval.bm25_PISAretriever import BM25Retriever
 from retrieval.biencoder_retriever import BiEncoderRetriever
 from pruning.qds_pruning import documents_to_keep as qds_keep
+from pruning.qualt5_pruning import documents_to_keep as qt5_keep
 
 DATASETS = {
     "dl19":   "irds:msmarco-passage/trec-dl-2019/judged",
@@ -32,7 +33,7 @@ def weighted_rrf(res_a, res_b, alpha, k=60, num_results=1000):
 
 def tune_alpha(bm25, dense, n_queries=2000, seed=42):
     ds = pt.get_dataset("irds:msmarco-passage/dev/small")
-    topics = ds.get_topics(tokenise_query=False).sample(n_queries, random_state=seed)
+    topics = ds.get_topics().sample(n_queries, random_state=seed)
     qrels = ds.get_qrels()
     res_bm25, res_dense = bm25(topics), dense(topics)      # retrieval una volta sola
 
@@ -49,7 +50,7 @@ def evaluate(bm25, dense, tag, out_dir="results", alpha=0.5):
     os.makedirs(out_dir, exist_ok=True)
     for name, irds in DATASETS.items():
         ds = pt.get_dataset(irds)
-        topics, qrels = ds.get_topics(tokenise_query=False), ds.get_qrels()
+        topics, qrels = ds.get_topics(), ds.get_qrels()
 
         res_bm25 = bm25(topics)
         res_dense = dense(topics)
@@ -72,8 +73,13 @@ def main():
     dense = BiEncoderRetriever("my_index.flex").retriever(1000)
 
     bm25_pruned = BM25Retriever("index_pisa_qt5_30").retriever(1000)
-    dense_pruned = BiEncoderRetriever("my_index.flex", kept_docnos=qds_keep(0.30)).retriever(1000)
-
+    """
+    dense_pruned = BiEncoderRetriever(
+        "my_index.flex",
+        kept_docnos=qds_keep(0.30, indices_dir="/home/galardi/qds-index-pruning/indices_msmarco_all-MiniLM-L6-v2"),
+    ).retriever(1000)
+    """
+    dense_pruned = BiEncoderRetriever("my_index.flex", kept_docnos=qt5_keep(0.30)).retriever(1000)
     alpha = tune_alpha(bm25, dense)
     evaluate(bm25, dense, tag="full", alpha=alpha)
 
