@@ -73,13 +73,13 @@ def main():
     dense = BiEncoderRetriever("my_index.flex").retriever(1000)
 
     bm25_pruned = BM25Retriever("index_pisa_qt5_30").retriever(1000)
-    """
+    
     dense_pruned = BiEncoderRetriever(
         "my_index.flex",
-        kept_docnos=qds_keep(0.30, indices_dir="/home/galardi/qds-index-pruning/indices_msmarco_all-MiniLM-L6-v2"),
+        kept_docnos=qds_keep(0.10, indices_dir="/home/galardi/qds-index-pruning/indices_msmarco_all-MiniLM-L6-v2"),
     ).retriever(1000)
-    """
-    dense_pruned = BiEncoderRetriever("my_index.flex", kept_docnos=qt5_keep(0.30)).retriever(1000)
+    
+    #dense_pruned = BiEncoderRetriever("my_index.flex", kept_docnos=qt5_keep(0.30)).retriever(1000)
     alpha = tune_alpha(bm25, dense)
     evaluate(bm25, dense, tag="full", alpha=alpha)
 

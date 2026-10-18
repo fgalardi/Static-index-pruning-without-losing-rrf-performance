@@ -43,9 +43,14 @@ class BM25Retriever:
 
 
 def main():
-    bm25 = BM25Retriever("index_pisa_qt5_30")
+    bm25 = BM25Retriever("index_pisa_qt5_70")
     corpus = load_msmarco_corpus("/data/collections/MSMARCO/passage/collection.tsv")
-    bm25.build_index(corpus,kept_docnos=documents_to_keep(0.30))
-
+    bm25.build_index(corpus,kept_docnos=documents_to_keep(0.70))
+    """
+    for pruned in (0.10, 0.20, 0.40, 0.50, 0.60):
+        path = f"index_pisa_qt5_{round(pruned * 100)}"
+        BM25Retriever(path).build_index(corpus, kept_docnos=documents_to_keep(pruned))
+        print("fatto:", path)
+"""
 if __name__ == "__main__":
     main()
