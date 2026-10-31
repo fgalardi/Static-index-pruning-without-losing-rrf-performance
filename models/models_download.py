@@ -1,16 +1,7 @@
-from transformers import AutoModel, AutoTokenizer, AutoModelForCausalLM, AutoModelForSeq2SeqLM, AutoModelForSequenceClassification
+from transformers import AutoModel, AutoTokenizer
 from sentence_transformers import SentenceTransformer
-from huggingface_hub import snapshot_download
 
 
-
-AutoTokenizer.from_pretrained(
-    "openai-community/gpt2"
-).save_pretrained("./gpt2")
-
-AutoModelForCausalLM.from_pretrained(
-    "openai-community/gpt2"
-).save_pretrained("./gpt2")
 
 
 
@@ -25,15 +16,6 @@ AutoModel.from_pretrained(
 
 
 
-AutoTokenizer.from_pretrained(
-    "Vamsi/T5_Paraphrase_Paws"
-).save_pretrained("./t5_paraphrase")
-
-AutoModelForSeq2SeqLM.from_pretrained(
-    "Vamsi/T5_Paraphrase_Paws"
-).save_pretrained("./t5_paraphrase")
-
-
 
 SentenceTransformer(
     "sentence-transformers/all-MiniLM-L6-v2"
@@ -46,23 +28,3 @@ SentenceTransformer(
 ).save("./e5-base-v2")
 
 
-id2label = {0: "bm25", 1: "semantic"}
-label2id = {"bm25": 0, "semantic": 1}
-
-AutoTokenizer.from_pretrained(
-    "distilbert/distilbert-base-uncased"
-).save_pretrained("./distilbert-router-base")
-
-AutoModelForSequenceClassification.from_pretrained(
-    "distilbert/distilbert-base-uncased",
-    num_labels=2,
-    id2label=id2label,
-    label2id=label2id
-).save_pretrained("./distilbert-router-base")
-
-
-
-snapshot_download(
-    repo_id="Qwen/Qwen3-32B-AWQ",
-    local_dir="./Qwen3-32B-AWQ"
-)
