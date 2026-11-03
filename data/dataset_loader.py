@@ -7,7 +7,7 @@ from beir import util
 from beir.datasets.data_loader import GenericDataLoader
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from data.beir_collections import load_beir_as_frames
+
 
 #da fare quando voglio usare i dataset di ir_datasets già scaricati
 #from dotenv import load_dotenv
