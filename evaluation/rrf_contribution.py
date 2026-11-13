@@ -4,7 +4,9 @@ Analisi 1 (Recall@1000, rel >= 2): rilevanti nei primi 1000 della RRF, divisi pe
 Analisi 2 (nDCG@10): documenti entrati nei primi 10 della RRF rispetto ai primi 10 di TAS-B,
            e documenti usciti; rilevanza media, quote rel>=2 / rel>=1 / non giudicati.
 Dataset: TREC DL19, DL20, DL-Hard. Usa le run gia' esistenti.
-Salva: results/rrf_contribution/rrf_contribution.csv (una riga per dataset)."""
+Salva: results/rrf_contribution/rrf_contribution.csv (una riga per dataset)
+       results/rrf_contribution/top10_docs.csv   (un documento entrato/uscito per riga, con le
+                                                  posizioni in TAS-B, BM25 e RRF, da 1; vuota = assente)."""
 import sys
 from pathlib import Path
 import pandas as pd
@@ -34,6 +36,7 @@ def analyse(ds, qrels):
     a1 = dict(n_rel=0, rel_tasb=0, rel_rrf=0, rel_rrf_both=0, rel_rrf_only_bm25=0,
               rel_rrf_only_tasb=0, gained=0, lost=0, queries_gain=0, queries_loss=0)
     entered, exited = [], []                         # (docno, label o None, provenienza)
+    docs = []                                        # righe di top10_docs.csv
     for q, lab in labels.items():
         b, t, f = set(B.get(q, [])), set(T.get(q, [])), set(F.get(q, []))
         rel = {d for d, l in lab.items() if l >= REL}
@@ -55,6 +58,13 @@ def analyse(ds, qrels):
             entered.append((lab.get(d), d in b10, origin))
         for d in set(t10) - set(f10):
             exited.append((lab.get(d), None, None))
+        pos = {name: {d: i + 1 for i, d in enumerate(lst.get(q, []))}
+               for name, lst in (("tasb", T), ("bm25", B), ("rrf", F))}
+        for group, ds_ in (("entered", set(f10) - set(t10)), ("exited", set(t10) - set(f10))):
+            for d in ds_:
+                docs.append({"dataset": ds, "qid": q, "docno": d, "group": group,
+                             "rank_tasb": pos["tasb"].get(d), "rank_bm25": pos["bm25"].get(d),
+                             "rank_rrf": pos["rrf"].get(d), "label": lab.get(d)})
 
     def stats(rows, prefix):
         s = pd.DataFrame(rows, columns=["label", "in_bm25_top10", "origin"])
@@ -75,21 +85,24 @@ def analyse(ds, qrels):
            "recall_tasb": a1["rel_tasb"] / a1["n_rel"], "recall_rrf": a1["rel_rrf"] / a1["n_rel"],
            "net_gain": a1["gained"] - a1["lost"],
            **stats(entered, "entered"), **stats(exited, "exited")}
-    return row
+    return row, docs
 
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    rows = []
+    rows, docs = [], []
     for ds, irds in TEST_DS.items():
         qrels = pt.get_dataset(irds).get_qrels()
-        rows.append(analyse(ds, qrels))
+        row, d = analyse(ds, qrels)
+        rows.append(row)
+        docs += d
         print(f"{ds}: fatto")
     df = pd.DataFrame(rows)
     df.to_csv(OUT / "rrf_contribution.csv", index=False)
+    pd.DataFrame(docs).to_csv(OUT / "top10_docs.csv", index=False)
     pd.set_option("display.width", 200)
     print("\n" + df.set_index("dataset").T.round(4).to_string())
-    print(f"\nSalvato {OUT / 'rrf_contribution.csv'}")
+    print(f"\nSalvati {OUT / 'rrf_contribution.csv'} e {OUT / 'top10_docs.csv'}")
 
 
 if __name__ == "__main__":

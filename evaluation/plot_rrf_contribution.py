@@ -3,13 +3,19 @@ Pannello 1: cascata della recall (rel >= 2) da TAS-B alla RRF: + rilevanti porta
             - rilevanti di TAS-B esclusi dal taglio a 1000.
 Pannello 2: composizione per rilevanza dei documenti entrati nei primi 10 della RRF
             e di quelli di TAS-B usciti dai primi 10.
-Legge results/rrf_contribution/rrf_contribution.csv; salva .png e .pdf nella stessa cartella."""
+Pannello 3 (un grafico per dataset): posizione in TAS-B vs posizione in BM25 di ogni documento
+            entrato / uscito; pieno = rel >= 2.
+Legge results/rrf_contribution/rrf_contribution.csv e top10_docs.csv;
+salva rrf_contribution.png e .pdf nella stessa cartella."""
+import numpy as np
 from pathlib import Path
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 
 SRC = Path("results/rrf_contribution/rrf_contribution.csv")
+DOCS = SRC.parent / "top10_docs.csv"
+ABSENT = 6000                                       # posizione disegnata per "assente dai primi 1000"
 OUT = SRC.parent
 NAMES = {"dl19": "TREC DL19", "dl20": "TREC DL20", "dlhard": "TREC DL-Hard"}
 C = {"tasb": "#3a9c5a", "rrf": "#2a78d6", "gain": "#8fc1ea", "loss": "#e0605a",
@@ -79,12 +85,54 @@ def composition(ax, df):
               loc="upper center", bbox_to_anchor=(0.5, -0.17), ncol=4, frameon=False, fontsize=8)
 
 
+def ranks(ax, docs, ds, rng):
+    sub = docs[docs["dataset"] == ds]
+    for grp, color, marker, name in (("exited", C["loss"], "^", "Usciti (primi 10 di TAS-B)"),
+                                     ("entered", C["rrf"], "o", "Entrati (primi 10 della RRF)")):
+        g = sub[sub["group"] == grp]
+        x = g["rank_tasb"].fillna(ABSENT).to_numpy(float) * rng.uniform(0.92, 1.08, len(g))  # jitter
+        y = g["rank_bm25"].fillna(ABSENT).to_numpy(float) * rng.uniform(0.92, 1.08, len(g))
+        rel = g["label"].fillna(0).to_numpy() >= 2
+        ax.scatter(x[rel], y[rel], s=18, color=color, marker=marker, alpha=0.7, lw=0, label=name)
+        ax.scatter(x[~rel], y[~rel], s=18, facecolor="none", edgecolor=color, marker=marker,
+                   alpha=0.7, lw=0.9)
+    for v in (10.5,):
+        ax.axvline(v, color="#777777", ls="--", lw=0.8)
+        ax.axhline(v, color="#777777", ls="--", lw=0.8)
+    ticks, labels = [1, 10, 100, 1000, ABSENT], ["1", "10", "100", "1000", "assente"]
+    for setter_scale, setter_ticks, setter_lim in ((ax.set_xscale, ax.set_xticks, ax.set_xlim),
+                                                   (ax.set_yscale, ax.set_yticks, ax.set_ylim)):
+        setter_scale("log")
+        setter_ticks(ticks, labels)
+        setter_lim(0.8, ABSENT * 1.3)
+    ax.minorticks_off()
+    ax.invert_yaxis()                                 # posizione 1 di BM25 in alto
+    ax.set_xlabel("Posizione in TAS-B")
+    ax.set_ylabel("Posizione in BM25")
+    ax.set_title(NAMES[ds], fontsize=10)
+    ax.grid(alpha=0.2)
+    ax.spines[["top", "right"]].set_visible(False)
+
+
 def main():
     df = pd.read_csv(SRC).set_index("dataset").loc[list(NAMES)].reset_index()
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 5), gridspec_kw={"width_ratios": [1.15, 1]})
+    docs = pd.read_csv(DOCS)
+    fig = plt.figure(figsize=(13, 10))
+    gs = fig.add_gridspec(2, 6, height_ratios=[1, 0.9], hspace=0.45, wspace=0.9)
+    a1, a2 = fig.add_subplot(gs[0, :3]), fig.add_subplot(gs[0, 3:])
     waterfall(a1, df)
     composition(a2, df)
-    fig.tight_layout()
+    rng = np.random.default_rng(0)
+    axes3 = [fig.add_subplot(gs[1, 2 * i:2 * i + 2]) for i in range(len(NAMES))]
+    for ax, ds in zip(axes3, NAMES):
+        ranks(ax, docs, ds, rng)
+    h, l = axes3[0].get_legend_handles_labels()
+    h += [plt.Line2D([], [], ls="", marker="o", markerfacecolor="#555555", markeredgecolor="#555555"),
+          plt.Line2D([], [], ls="", marker="o", markerfacecolor="none", markeredgecolor="#555555")]
+    l += ["pieno: rel ≥ 2", "vuoto: rel < 2 o non giudicato"]
+    fig.legend(h, l, loc="lower center", ncol=4, frameon=False, fontsize=8.5, bbox_to_anchor=(0.5, -0.01))
+    fig.text(0.5, 0.455, "Dove stanno, nelle due liste, i documenti entrati e usciti dai primi 10 "
+             "(linee tratteggiate: posizione 10)", ha="center", fontsize=11)
     for ext in ("png", "pdf"):
         fig.savefig(OUT / f"rrf_contribution.{ext}", dpi=200, bbox_inches="tight")
     print(f"Salvato {OUT / 'rrf_contribution.png'} (e .pdf)")
