@@ -30,4 +30,5 @@ features.parquet
 tas-b
 data/beir_datasets
 index_pisa*
+indexes_beir_pruning/
 
